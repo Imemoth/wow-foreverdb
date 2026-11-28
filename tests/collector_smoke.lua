@@ -1579,7 +1579,16 @@ test("pending candidates expire on update without waiting for another event", fu
     equal(f.PendingDisenchant.itemId, 9001)
     s:update(6.1)
     equal(f.PendingDisenchant, nil)
+    s:event("ITEM_LOCK_CHANGED", 0, 1)
+    equal(f.PendingDisenchant, nil)
+    s:event("UNIT_SPELLCAST_START", "player", "expired-operation", 13262)
+    s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "expired-operation", 13262)
+    s.slots = { { id = 10940, qty = 1 } }
+    s:event("LOOT_READY")
+    equal(f.DB.sources["item:9001"], nil)
+    equal(f:GetDatabaseStats().unresolvedLootWindows, 1)
     contains(table.concat(s.messages, "\n"), "target-candidate-expired-without-follow-up-event")
+    contains(table.concat(s.messages, "\n"), "late-item-lock-after-rejected-operation")
 end)
 
 test("loot close invalidates an unconfirmed candidate", function()
