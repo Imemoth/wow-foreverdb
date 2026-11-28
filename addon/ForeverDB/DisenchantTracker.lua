@@ -8,7 +8,7 @@ local CURSOR_CLEAR_GRACE_SECONDS = 0.25
 local CANDIDATE_FRESHNESS_SECONDS = 6
 local MAX_CAST_LIFETIME_SECONDS = 8
 local CONFIRMED_LOOT_WINDOW_SECONDS = 20
-local LATE_ITEM_LOCK_GRACE_SECONDS = 0.5
+local CLEANUP_INTERVAL_SECONDS = 0.25
 
 local function trace(reason)
     FDB:Debug("disenchant:", reason)
@@ -42,6 +42,9 @@ local function clearPendingDisenchant(reason)
         FDB.LastRejectedDisenchant = {
             itemId = FDB.PendingDisenchant.itemId,
             at = GetTime and GetTime() or FDB.PendingDisenchant.at,
+            bag = FDB.PendingDisenchant.bag,
+            slot = FDB.PendingDisenchant.slot,
+            operationId = FDB.PendingDisenchant.operationId,
         }
     end
     FDB.PendingDisenchant = nil
@@ -55,6 +58,9 @@ local function clearDisenchantCast(reason)
             FDB.LastRejectedDisenchant = {
                 itemId = FDB.CastingDisenchant.candidate.itemId,
                 at = GetTime and GetTime() or FDB.CastingDisenchant.startedAt,
+                bag = FDB.CastingDisenchant.candidate.bag,
+                slot = FDB.CastingDisenchant.candidate.slot,
+                operationId = FDB.CastingDisenchant.candidate.operationId,
             }
         end
     end
@@ -84,6 +90,36 @@ end
 local function itemIdFromLink(link)
     if type(link) ~= "string" then return nil end
     return tonumber(link:match("item:(%d+)"))
+end
+
+local function resolveItemName(link, itemId)
+    if not GetItemInfo then return nil end
+    local ok, name, resolvedLink = pcall(GetItemInfo, link or itemId)
+    if not ok or type(name) ~= "string" or name == "" then return nil end
+    if type(resolvedLink) == "string" then
+        local resolvedId = itemIdFromLink(resolvedLink)
+        if resolvedId and resolvedId ~= itemId then return nil end
+    end
+    return name
+end
+
+local function refreshCandidateName(candidate, itemId)
+    if not candidate or candidate.itemId ~= itemId then return false end
+    local name = resolveItemName(candidate.link, candidate.itemId)
+    if not name then return false end
+    candidate.name = name
+    return true
+end
+
+local function refreshActiveItemNames(itemId)
+    local updated = false
+    if refreshCandidateName(FDB.PendingDisenchant, itemId) then updated = true end
+    if FDB.CastingDisenchant
+        and refreshCandidateName(FDB.CastingDisenchant.candidate, itemId) then
+        updated = true
+    end
+    if refreshCandidateName(FDB.ActiveDisenchant, itemId) then updated = true end
+    if updated then trace("input-item-name-resolved-for-active-operation") end
 end
 
 local function getContainerItemLink(bag, slot)
@@ -185,12 +221,18 @@ function FDB:RememberDisenchantTarget(bag, slot, origin)
         return
     end
 
+    local linkId = itemIdFromLink(link)
+    if linkId and linkId ~= itemId then
+        trace("target-callback-rejected=item-link-id-mismatch")
+        return
+    end
+
     self:RememberDisenchantItem(
-        itemId, link, origin, cursorClassification(), now, true
+        itemId, link, origin, cursorClassification(), now, true, bag, slot
     )
 end
 
-function FDB:RememberDisenchantItem(item, link, origin, cursorMode, now, callbackReported)
+function FDB:RememberDisenchantItem(item, link, origin, cursorMode, now, callbackReported, targetBag, targetSlot)
     now = now or (GetTime and GetTime() or 0)
     origin = origin or "spell-target-item"
     local activeAt = self.DisenchantCursorActiveAt
@@ -227,23 +269,39 @@ function FDB:RememberDisenchantItem(item, link, origin, cursorMode, now, callbac
         return
     end
 
-    local recentlyConsumed = self.LastConsumedDisenchant
-    if origin == "item-lock" and recentlyConsumed
-        and recentlyConsumed.itemId == itemId
-        and now >= recentlyConsumed.at
-        and now - recentlyConsumed.at <= LATE_ITEM_LOCK_GRACE_SECONDS then
-        trace("target-callback-rejected=late-item-lock-after-consumed-operation; age-ms="
-            .. ageMilliseconds(recentlyConsumed.at, now))
-        return
-    end
-    local recentlyRejected = self.LastRejectedDisenchant
-    if origin == "item-lock" and recentlyRejected
-        and recentlyRejected.itemId == itemId
-        and now >= recentlyRejected.at
-        and now - recentlyRejected.at <= LATE_ITEM_LOCK_GRACE_SECONDS then
-        trace("target-callback-rejected=late-item-lock-after-rejected-operation; age-ms="
-            .. ageMilliseconds(recentlyRejected.at, now))
-        return
+    if origin == "item-lock" then
+        -- Item locks also fire for ordinary bag updates, including after a
+        -- Disenchant result has already been consumed. They can identify a
+        -- target only while a relevant cursor or confirmed 13262 cast exists.
+        -- A duplicate of the secure container-use hook is harmless and is
+        -- accepted as a duplicate only for that same candidate and slot.
+        local pending = self.PendingDisenchant
+        local sameContainerOperation = isFreshCandidate(pending, now)
+            and pending.origin == "container-use"
+            and pending.itemId == itemId
+            and pending.bag == targetBag
+            and pending.slot == targetSlot
+        local cast = self.CastingDisenchant
+        local castIsCurrent = cast and now >= cast.startedAt
+            and now - cast.startedAt <= MAX_CAST_LIFETIME_SECONDS
+        local cursorIsCurrent = activeAt ~= nil
+            and now >= activeAt
+            and now - activeAt <= TARGET_WINDOW_SECONDS
+        local cursorClearIsCurrent = clearAge ~= nil
+            and clearAge >= 0
+            and clearAge <= CURSOR_CLEAR_GRACE_SECONDS
+        if not sameContainerOperation and not castIsCurrent
+            and not cursorIsCurrent and not cursorClearIsCurrent then
+            local last = self.LastConsumedDisenchant
+            if last and last.bag == targetBag and last.slot == targetSlot then
+                trace("target-callback-rejected=late-item-lock-after-consumed-operation")
+            elseif self.LastRejectedDisenchant then
+                trace("target-callback-rejected=late-item-lock-after-rejected-operation")
+            else
+                trace("target-callback-rejected=item-lock-without-active-target-operation")
+            end
+            return
+        end
     end
 
     local candidate = self.CastingDisenchant
@@ -262,18 +320,17 @@ function FDB:RememberDisenchantItem(item, link, origin, cursorMode, now, callbac
     end
 
     local function makeCandidate()
-        local name
-        if GetItemInfo then
-            name = GetItemInfo(link or itemId)
-        end
         return {
             itemId = itemId,
-            name = name,
+            name = resolveItemName(link, itemId),
             link = link,
             at = now,
             cursorMode = cursorMode,
             origin = origin,
             cursorActiveAt = activeAt,
+            bag = targetBag,
+            slot = targetSlot,
+            operationId = self:NextDisenchantOperationId(),
         }
     end
 
@@ -292,7 +349,13 @@ function FDB:RememberDisenchantItem(item, link, origin, cursorMode, now, callbac
             local rejectedCandidate = candidate.candidate
             candidate.candidate = nil
             candidate.ambiguous = true
-            self.LastRejectedDisenchant = { itemId = rejectedCandidate.itemId, at = now }
+            self.LastRejectedDisenchant = {
+                itemId = rejectedCandidate.itemId,
+                at = now,
+                bag = rejectedCandidate.bag,
+                slot = rejectedCandidate.slot,
+                operationId = rejectedCandidate.operationId,
+            }
             trace("target-callback-rejected=multiple-input-items-during-cast; second=" .. origin)
             return
         end
@@ -317,7 +380,13 @@ function FDB:RememberDisenchantItem(item, link, origin, cursorMode, now, callbac
         else
             self.PendingDisenchant = nil
             self.DisenchantTargetAmbiguousAt = previous.at
-            self.LastRejectedDisenchant = { itemId = previous.itemId, at = now }
+            self.LastRejectedDisenchant = {
+                itemId = previous.itemId,
+                at = now,
+                bag = previous.bag,
+                slot = previous.slot,
+                operationId = previous.operationId,
+            }
             trace("target-callback-rejected=multiple-input-items; first="
                 .. tostring(previous.origin or "unknown") .. "; second=" .. origin)
             return
@@ -394,6 +463,11 @@ function FDB:BeginDisenchantCast(castGuid)
     clearCursorOperation()
 end
 
+function FDB:NextDisenchantOperationId()
+    self.DisenchantOperationSequence = (self.DisenchantOperationSequence or 0) + 1
+    return self.DisenchantOperationSequence
+end
+
 function FDB:ArmDisenchant(castGuid)
     local now = GetTime and GetTime() or 0
     if self.ActiveDisenchant then
@@ -444,7 +518,13 @@ function FDB:ArmDisenchant(castGuid)
             trace("spell-13262-confirmed-but-candidate-rejected=expired-target-window; callback="
                 .. tostring(candidate.origin or "unknown") .. "; age-ms="
                 .. ageMilliseconds(candidate.at, now))
-            self.LastRejectedDisenchant = { itemId = candidate.itemId, at = now }
+            self.LastRejectedDisenchant = {
+                itemId = candidate.itemId,
+                at = now,
+                bag = candidate.bag,
+                slot = candidate.slot,
+                operationId = candidate.operationId,
+            }
             self.PendingDisenchant = nil
             clearCursorOperation()
             return
@@ -497,9 +577,53 @@ function FDB:ConsumeActiveDisenchant()
         self.LastConsumedDisenchant = {
             itemId = self.ActiveDisenchant.itemId,
             at = GetTime and GetTime() or self.ActiveDisenchant.confirmedAt,
+            bag = self.ActiveDisenchant.bag,
+            slot = self.ActiveDisenchant.slot,
+            operationId = self.ActiveDisenchant.operationId,
         }
     end
     self.ActiveDisenchant = nil
+end
+
+local function cleanupExpiredDisenchantState(now)
+    local pending = FDB.PendingDisenchant
+    if pending and (now < pending.at
+        or now - pending.at > CANDIDATE_FRESHNESS_SECONDS) then
+        clearPendingDisenchant("target-candidate-expired-without-follow-up-event")
+    end
+
+    local casting = FDB.CastingDisenchant
+    if casting and (now < casting.startedAt
+        or now - casting.startedAt > MAX_CAST_LIFETIME_SECONDS) then
+        clearDisenchantCast("cast-expired-without-follow-up-event")
+    end
+
+    local active = FDB.ActiveDisenchant
+    if active and (now < (active.confirmedAt or active.at or now)
+        or now - (active.confirmedAt or active.at or now)
+            > CONFIRMED_LOOT_WINDOW_SECONDS) then
+        trace("target-expired-before-loot")
+        FDB.LastRejectedDisenchant = {
+            itemId = active.itemId,
+            at = now,
+            bag = active.bag,
+            slot = active.slot,
+            operationId = active.operationId,
+        }
+        FDB.ActiveDisenchant = nil
+    end
+
+    local cursorAt = FDB.DisenchantCursorActiveAt
+    if cursorAt and (now < cursorAt
+        or now - cursorAt > TARGET_WINDOW_SECONDS) then
+        clearCursorOperation()
+    end
+
+    local ambiguousAt = FDB.DisenchantTargetAmbiguousAt
+    if ambiguousAt and (now < ambiguousAt
+        or now - ambiguousAt > CANDIDATE_FRESHNESS_SECONDS) then
+        FDB.DisenchantTargetAmbiguousAt = nil
+    end
 end
 
 local function hookContainerUse()
@@ -558,6 +682,8 @@ function FDB:InitializeDisenchantTracker()
     disenchantFrame = CreateFrame("Frame")
     disenchantFrame:RegisterEvent("CURSOR_CHANGED")
     disenchantFrame:RegisterEvent("ITEM_LOCK_CHANGED")
+    disenchantFrame:RegisterEvent("LOOT_CLOSED")
+    disenchantFrame:RegisterEvent("GET_ITEM_INFO_RECEIVED")
     disenchantFrame:RegisterEvent("UNIT_SPELLCAST_START")
     disenchantFrame:RegisterEvent("UNIT_SPELLCAST_SUCCEEDED")
     disenchantFrame:RegisterEvent("UNIT_SPELLCAST_STOP")
@@ -568,6 +694,23 @@ function FDB:InitializeDisenchantTracker()
     disenchantFrame:SetScript(
         "OnEvent",
         function(_, event, unitTarget, arg2, arg3)
+            if event == "GET_ITEM_INFO_RECEIVED" then
+                local itemId = tonumber(unitTarget)
+                if itemId and arg2 ~= false then
+                    refreshActiveItemNames(itemId)
+                end
+                return
+            end
+
+            if event == "LOOT_CLOSED" then
+                if not FDB.ActiveDisenchant then
+                    clearPendingDisenchant("target-candidate-cleared-by-loot-close")
+                    clearDisenchantCast("cast-cleared-by-loot-close")
+                end
+                clearCursorOperation()
+                return
+            end
+
             if event == "CURSOR_CHANGED" then
                 local active, mode =
                     getDisenchantCursor()
@@ -711,6 +854,14 @@ function FDB:InitializeDisenchantTracker()
             end
         end
     )
+
+    local cleanupElapsed = 0
+    disenchantFrame:SetScript("OnUpdate", function(_, elapsed)
+        cleanupElapsed = cleanupElapsed + (tonumber(elapsed) or 0)
+        if cleanupElapsed < CLEANUP_INTERVAL_SECONDS then return end
+        cleanupElapsed = cleanupElapsed - CLEANUP_INTERVAL_SECONDS
+        cleanupExpiredDisenchantState(GetTime and GetTime() or 0)
+    end)
 
     if not GetCursorInfo then
         trace("cursor-api-unavailable")

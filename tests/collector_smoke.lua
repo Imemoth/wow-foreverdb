@@ -28,6 +28,8 @@ local function setup(api)
         zoneName = "Test Zone",
         mapName = "Test Zone",
         sourceName = "Test Herb Node",
+        itemInfoAvailable = true,
+        itemInfoName = "Test Input",
     }
     local FDB = {}
     print = function(...)
@@ -114,7 +116,12 @@ local function setup(api)
     SpellCanTargetItemID = function()
         return false
     end
-    GetItemInfo = function() return "Test Input" end
+    GetItemInfo = function(item)
+        if not state.itemInfoAvailable then return nil end
+        local itemId = tonumber(item)
+            or tonumber(type(item) == "string" and item:match("item:(%d+)"))
+        return state.itemInfoName, itemId and ("item:" .. itemId) or nil
+    end
     local container = {
         UseContainerItem = function() end,
         GetContainerItemLink = function() return "item:" .. state.containerItemId end,
@@ -228,7 +235,7 @@ test("herbalism identity, item aggregation, status/last and export", function()
     equal(f.PendingGathering, nil)
     equal(f:GetDatabaseStats().unresolvedLootWindows, 0)
     f:PrintStatus(); f:PrintLastObservation()
-    contains(table.concat(s.messages, "\n"), "geo-a-disenchant-correlation-3")
+    contains(table.concat(s.messages, "\n"), "geo-a-disenchant-correlation-4")
     contains(table.concat(s.messages, "\n"), "herbalism: 1")
     contains(table.concat(s.messages, "\n"), "last: herbalism gameobject 1618")
     contains(ForeverDB_Export, "B|gameobject|1618|0|herbalism|1")
@@ -663,7 +670,7 @@ test("status reports a distinguishable diagnostic build and debug state", functi
     local f, s = setup()
     f:PrintStatus()
     local output = table.concat(s.messages, "\n")
-    contains(output, "build: geo-a-disenchant-correlation-3 debug: on")
+    contains(output, "build: geo-a-disenchant-correlation-4 debug: on")
     contains(output, "schema: 11")
     contains(output, "0.7.3-alpha")
 end)
@@ -1502,6 +1509,144 @@ test("consumed item-lock callback cannot be reused as a later Disenchant candida
     equal(f.DB.sources["item:9001"].buckets.disenchant.observations, 1)
     equal(f:GetDatabaseStats().unresolvedLootWindows, 1)
     contains(table.concat(s.messages, "\n"), "late-item-lock-after-consumed-operation")
+end)
+
+test("two consecutive same-type Disenchants are separate input operations", function()
+    local f, s = setup("modern")
+    s.slots = { { id = 10940, qty = 1 } }
+    s.hooks.use(0, 1)
+    s:event("UNIT_SPELLCAST_START", "player", "first-same-type", 13262)
+    s.now = s.now + 3.1
+    s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "first-same-type", 13262)
+    s:event("LOOT_READY")
+    s:event("LOOT_CLOSED")
+    local firstOperationId = f.LastConsumedDisenchant.operationId
+
+    s.now = s.now + 0.1
+    s.hooks.use(0, 1)
+    s:event("UNIT_SPELLCAST_START", "player", "second-same-type", 13262)
+    s.now = s.now + 3.1
+    s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "second-same-type", 13262)
+    s:event("LOOT_READY")
+
+    local bucket = f.DB.sources["item:9001"].buckets.disenchant
+    equal(bucket.observations, 2)
+    equal(bucket.items["10940"].quantity, 2)
+    equal(f.PendingDisenchant, nil)
+    assert(f.LastConsumedDisenchant.operationId ~= firstOperationId,
+        "same-type operations must retain distinct transient identities")
+end)
+
+test("late item-lock after a rejected operation cannot seed a later cast", function()
+    local f, s = setup("modern")
+    s:event("CURSOR_CHANGED")
+    s.hooks.use(0, 1)
+    s:event("UNIT_SPELLCAST_START", "player", "rejected-cast", 13262)
+    s:event("UNIT_SPELLCAST_FAILED", "player", "rejected-cast", 13262)
+    equal(f.PendingDisenchant, nil)
+
+    s:event("ITEM_LOCK_CHANGED", 0, 1)
+    equal(f.PendingDisenchant, nil)
+    s:event("UNIT_SPELLCAST_START", "player", "unrelated-later-cast", 13262)
+    s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "unrelated-later-cast", 13262)
+    s.slots = { { id = 10940, qty = 1 } }
+    s:event("LOOT_READY")
+
+    equal(f.DB.sources["item:9001"], nil)
+    equal(f:GetDatabaseStats().unresolvedLootWindows, 1)
+    contains(table.concat(s.messages, "\n"), "late-item-lock-after-rejected-operation")
+end)
+
+test("unrelated item-lock with no target operation cannot pair with Disenchant", function()
+    local f, s = setup("modern")
+    s.cursorType = nil
+    s.cursorSpellId = nil
+    s:event("ITEM_LOCK_CHANGED", 0, 1)
+    equal(f.PendingDisenchant, nil)
+
+    s:event("UNIT_SPELLCAST_START", "player", "unrelated-item-lock-followup", 13262)
+    s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "unrelated-item-lock-followup", 13262)
+    s.slots = { { id = 10940, qty = 1 } }
+    s:event("LOOT_READY")
+    equal(f.DB.sources["item:9001"], nil)
+    equal(f:GetDatabaseStats().unresolvedLootWindows, 1)
+    contains(table.concat(s.messages, "\n"), "item-lock-without-active-target-operation")
+end)
+
+test("pending candidates expire on update without waiting for another event", function()
+    local f, s = setup("modern")
+    s.hooks.use(0, 1)
+    equal(f.PendingDisenchant.itemId, 9001)
+    s:update(6.1)
+    equal(f.PendingDisenchant, nil)
+    contains(table.concat(s.messages, "\n"), "target-candidate-expired-without-follow-up-event")
+end)
+
+test("loot close invalidates an unconfirmed candidate", function()
+    local f, s = setup("modern")
+    s.hooks.use(0, 1)
+    s:event("LOOT_CLOSED")
+    equal(f.PendingDisenchant, nil)
+    s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "success-after-closed-operation", 13262)
+    equal(f.ActiveDisenchant, nil)
+    contains(table.concat(s.messages, "\n"), "target-candidate-cleared-by-loot-close")
+end)
+
+test("input item name is captured when cache information is immediately available", function()
+    local f, s = setup("modern")
+    s.itemInfoName = "Woolen Cape"
+    s.slots = { { id = 10940, qty = 3 } }
+    s.hooks.use(0, 1)
+    s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "named-input", 13262)
+    s:event("LOOT_READY")
+    equal(f.DB.sources["item:9001"].name, "Woolen Cape")
+    equal(f.DB.lastObservation.sourceName, "Woolen Cape")
+end)
+
+test("missing item cache keeps item ID fallback and exact delayed response resolves active candidate", function()
+    local f, s = setup("modern")
+    s.itemInfoAvailable = false
+    s.slots = { { id = 10940, qty = 1 } }
+    s.hooks.use(0, 1)
+    equal(f.PendingDisenchant.name, nil)
+
+    s.itemInfoAvailable = true
+    s.itemInfoName = "Woolen Cape"
+    s:event("GET_ITEM_INFO_RECEIVED", 9002, true)
+    equal(f.PendingDisenchant.name, nil)
+    s:event("GET_ITEM_INFO_RECEIVED", 9001, true)
+    equal(f.PendingDisenchant.name, "Woolen Cape")
+
+    s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "delayed-name-input", 13262)
+    s:event("LOOT_READY")
+    equal(f.DB.sources["item:9001"].name, "Woolen Cape")
+    equal(f.DB.lastObservation.sourceName, "Woolen Cape")
+end)
+
+test("late item-cache response does not rewrite a consumed historical observation", function()
+    local f, s = setup("modern")
+    s.itemInfoAvailable = false
+    s.slots = { { id = 10940, qty = 1 } }
+    s.hooks.use(0, 1)
+    s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "cache-after-loot", 13262)
+    s:event("LOOT_READY")
+    equal(f.DB.lastObservation.sourceName, "Item 9001")
+
+    s.itemInfoAvailable = true
+    s.itemInfoName = "Woolen Cape"
+    s:event("GET_ITEM_INFO_RECEIVED", 9001, true)
+    equal(f.DB.lastObservation.sourceName, "Item 9001")
+    equal(f.DB.sources["item:9001"].name, "Item 9001")
+end)
+
+test("item cache result link must match the captured input item ID", function()
+    local f, s = setup("modern")
+    s.itemInfoName = "Wrong Item"
+    GetItemInfo = function() return "Wrong Item", "item:9002" end
+    s.slots = { { id = 10940, qty = 1 } }
+    s.hooks.use(0, 1)
+    equal(f.PendingDisenchant.itemId, 9001)
+    equal(f.PendingDisenchant.name, nil)
 end)
 
 test("target candidate without successful cast confirmation never records Disenchant", function()

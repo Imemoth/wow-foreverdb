@@ -1,0 +1,71 @@
+# Disenchant v4 stabilization
+
+PR #211 adds a bounded lifecycle correction to the Geo A 0.7.3 addon. This
+document records the source-level findings and the limits of the simulated
+verification; it is not evidence of a new live client run.
+
+## Findings
+
+The v3 LIVE trace showed that a lock callback could arrive after loot had
+consumed the active target. The prior guard rejected an `ITEM_LOCK_CHANGED`
+callback only when its item type matched the last consumed/rejected item and it
+arrived within 500 ms. A delayed lock for an emptied or changed bag slot could
+therefore bypass that guard, create a new pending candidate, and remain there
+until another event happened. An item ID identifies an item type, not a
+physical copy or target operation.
+
+The observed source ID `2584` is the WoW Forever client item `Woolen Cape`
+([Forever client data reference](https://tierhall.app/wow/items/2584)).
+Owner-provided LIVE evidence tied that input to the two recorded operations and
+their Strange Dust output. The target callback's item ID remains authoritative;
+the output material is never used to infer the destroyed input.
+
+`GetItemInfo()` may not return item data while the client cache is cold. The
+[WoW Forever 1.60.1 API reference](https://wowlua.dev/api/events/GET_ITEM_INFO_RECEIVED)
+documents `GET_ITEM_INFO_RECEIVED(itemID, success)` for data that was not
+cached when queried. The tracker now listens for that event and
+refreshes only a still-pending, casting, or active candidate whose item ID
+exactly equals the event item ID. A returned item link is also checked against
+the captured ID. If data is still unavailable, the existing `Item <ID>` display
+fallback remains. Cache results after loot consumption do not rewrite recorded
+or historical observation names.
+
+## v4 behavior
+
+- Target candidates carry a process-local operation sequence, input item ID,
+  item link when available, and bag slot for same-operation callback handling.
+  This state is transient; it is not written to SavedVariables or exports.
+- An item-lock event is eligible only with a current recognized cursor, a
+  current 13262 cast, or as a same-slot/same-item duplicate of a fresh
+  `container-use` candidate. Old item IDs alone cannot reopen a consumed or
+  rejected operation.
+- Candidate, cast, and confirmed-loot state is cleared on their existing 6-,
+  8-, and 20-second limits. An `OnUpdate` cleanup checks every 250 ms, and an
+  unconfirmed operation is invalidated on `LOOT_CLOSED`. These constants are
+  unchanged.
+- Same-type items can be disenchanted consecutively because each fresh secure
+  target callback creates a distinct operation candidate.
+- Successful spell 13262 remains mandatory. Ambiguous input callbacks,
+  unrelated spells, failed/interrupted casts, stale state and duplicate loot
+  remain fail-closed. Secure API post-hooks remain in place; no Blizzard UI
+  state is modified.
+- Existing global/geographic counters, zero-drop behavior, installation
+  identity, SavedVariables schema 11, export schema 9, and all Geo A event and
+  attribution contracts are unchanged.
+
+## Verification scope
+
+Lua 5.1 and 5.4 collector smoke fixtures cover late lock callbacks after
+consumption and rejection, repeated same-type operations, uncorrelated item
+locks, deterministic expiration, loot-close cleanup, and immediate, missing,
+delayed, mismatched-ID item-cache responses. The full collector fixtures also
+exercise the existing fishing event-order and geographic attribution cases.
+These tests simulate client APIs; they do not establish live negative-sequence
+behavior or a clean live taint log.
+
+The owner has already reported two positive v3 live Disenchant operations
+(build `geo-a-disenchant-correlation-3`), each capturing input item 2584 and
+recording Strange Dust x3 exactly once. The v4 change specifically addresses
+late callback reuse and name-cache readiness. A single further live
+Disenchant is recommended to verify the v4 event lifecycle on the Forever
+client; it consumes one input item. No historical observations are changed.

@@ -4,7 +4,7 @@ FDB = FDB or {}
 _G[addonName] = FDB
 
 FDB.VERSION = "0.7.3-alpha"
-FDB.BUILD_ID = "geo-a-disenchant-correlation-3"
+FDB.BUILD_ID = "geo-a-disenchant-correlation-4"
 FDB.SCHEMA_VERSION = 11
 -- The Companion's public ingestion contract remains schema 9; Geo A records
 -- are optional addon-export extensions until a later Companion phase parses them.
