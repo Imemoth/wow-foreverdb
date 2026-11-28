@@ -20,6 +20,7 @@ local function setup(api)
         slots = {},
         hooks = {},
         cursorSpellId = 13262,
+        cursorType = "spell",
         spellCanTargetItem = false,
     }
     local FDB = {}
@@ -64,8 +65,19 @@ local function setup(api)
     }
     C_Spell = { GetSpellName = function() return "Localized gathering spell" end }
     GetCursorInfo = function()
-        return "spell", nil, nil, state.cursorSpellId
+        return state.cursorType, nil, nil, state.cursorSpellId
     end
+    GetItemInfoInstant = function(item)
+        return tonumber(item) or tonumber(type(item) == "string" and item:match("item:(%d+)"))
+    end
+    C_Item = {
+        GetItemInfoInstant = function(item)
+            if item == "Test Input" then return 9001 end
+            return GetItemInfoInstant(item)
+        end,
+    }
+    SpellTargetItem = function() end
+    state.originalSpellTargetItem = SpellTargetItem
     SpellCanTargetItem = function()
         return state.spellCanTargetItem
     end
@@ -77,6 +89,7 @@ local function setup(api)
         UseContainerItem = function() end,
         GetContainerItemLink = function() return "item:9001" end,
     }
+    state.originalContainerUseItem = container.UseContainerItem
     C_Container, UseContainerItem, GetContainerItemLink = nil, nil, nil
     if api == "legacy" then
         UseContainerItem = container.UseContainerItem
@@ -85,8 +98,13 @@ local function setup(api)
         C_Container = container
     end
     hooksecurefunc = function(owner, name, callback)
-        if type(owner) == "string" then state.hooks.use = name
-        else state.hooks.use = callback end
+        local hookName = type(owner) == "string" and owner or name
+        local hookCallback = type(owner) == "string" and name or callback
+        if hookName == "UseContainerItem" then
+            state.hooks.use = hookCallback
+        elseif hookName == "SpellTargetItem" then
+            state.hooks.spellTarget = hookCallback
+        end
     end
     GetNumLootItems = function() return #state.slots end
     GetLootSourceInfo = function() return state.guid, 1 end
@@ -137,6 +155,7 @@ test("herbalism identity, item aggregation, status/last and export", function()
     equal(f.PendingGathering, nil)
     equal(f:GetDatabaseStats().unresolvedLootWindows, 0)
     f:PrintStatus(); f:PrintLastObservation()
+    contains(table.concat(s.messages, "\n"), "disenchant-target-correlation-1")
     contains(table.concat(s.messages, "\n"), "herbalism: 1")
     contains(table.concat(s.messages, "\n"), "last: herbalism gameobject 1618")
     contains(ForeverDB_Export, "B|gameobject|1618|0|herbalism|1")
@@ -211,16 +230,146 @@ test("disenchant combined-bag path captures target from item lock without cursor
     equal(f.ActiveDisenchant, nil)
     contains(
         table.concat(s.messages, "\n"),
-        "disenchant cursor detected item-target"
+        "disenchant-cursor-candidate-item-targetable"
     )
     contains(
         table.concat(s.messages, "\n"),
-        "disenchant target 9001 Test Input via item-lock"
+        "target-captured-item-lock"
     )
     contains(
         table.concat(s.messages, "\n"),
-        "disenchant armed 9001"
+        "target-armed-for-loot"
     )
+end)
+
+test("disenchant secure item-target path survives cursor-clear-before-target ordering", function()
+    local f, s = setup("modern")
+    s.slots = { { id = 10940, qty = 2 } }
+    assert(s.hooks.spellTarget, "SpellTargetItem hook absent")
+
+    s:event("CURSOR_CHANGED")
+    s.cursorType = nil
+    s.cursorSpellId = nil
+    s:event("CURSOR_CHANGED")
+    s.hooks.spellTarget("Test Input")
+    s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "cast", 13262)
+    s:event("LOOT_READY")
+
+    local b = f.DB.sources["item:9001"].buckets.disenchant
+    equal(b.observations, 1)
+    equal(b.items["10940"].quantity, 2)
+    equal(f:GetDatabaseStats().unresolvedLootWindows, 0)
+end)
+
+test("Combined Backpack targeting records one Disenchant observation without replacing secure APIs", function()
+    local f, s = setup("modern")
+    s.slots = { { id = 10940, qty = 2 } }
+    s:event("CURSOR_CHANGED")
+
+    -- UseContainerItem's original secure call can clear the cursor before its
+    -- hooksecurefunc post-hook runs.
+    s.cursorType = nil
+    s.cursorSpellId = nil
+    s:event("CURSOR_CHANGED")
+    s.hooks.use(0, 1)
+    s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "cast", 13262)
+    s:event("LOOT_READY")
+    s:event("LOOT_READY")
+
+    equal(f.DB.sources["item:9001"].buckets.disenchant.observations, 1)
+    equal(f.DB.sources["item:9001"].buckets.disenchant.items["10940"].quantity, 2)
+    equal(s.originalContainerUseItem, C_Container.UseContainerItem)
+    equal(s.originalSpellTargetItem, SpellTargetItem)
+    equal(f:GetDatabaseStats().unresolvedLootWindows, 0)
+end)
+
+test("disenchant secure item-target path survives target-before-cursor-clear ordering", function()
+    local f, s = setup("modern")
+    s.slots = { { id = 10940, qty = 2 } }
+    assert(s.hooks.spellTarget, "SpellTargetItem hook absent")
+
+    s:event("CURSOR_CHANGED")
+    s.hooks.spellTarget("item:9001")
+    s.cursorType = nil
+    s.cursorSpellId = nil
+    s:event("CURSOR_CHANGED")
+    s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "cast", 13262)
+    s:event("LOOT_READY")
+
+    local b = f.DB.sources["item:9001"].buckets.disenchant
+    equal(b.observations, 1)
+    equal(f:GetDatabaseStats().unresolvedLootWindows, 0)
+end)
+
+test("disenchant diagnostics identify transitions without item or bag data", function()
+    local f, s = setup("modern")
+    s.slots = { { id = 10940, qty = 2 } }
+    s:event("CURSOR_CHANGED")
+    s.cursorType = nil
+    s.cursorSpellId = nil
+    s:event("CURSOR_CHANGED")
+    if s.hooks.spellTarget then s.hooks.spellTarget("item:9001") end
+    s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "cast", 13262)
+    s.slots = { { id = 10940, qty = 2 } }
+    s:event("LOOT_READY")
+
+    local messages = table.concat(s.messages, "\n")
+    contains(messages, "disenchant:")
+    assert(not messages:find("9001", 1, true), "diagnostic leaked item ID")
+    assert(not messages:find("10940", 1, true), "diagnostic leaked loot item ID")
+    assert(not messages:find("Test Input", 1, true), "diagnostic leaked item name")
+    assert(not messages:find("bag", 1, true), "diagnostic leaked bag details")
+end)
+
+test("disenchant rejects ambiguous multiple input items for one target cursor", function()
+    local f, s = setup("modern")
+    s:event("CURSOR_CHANGED")
+    assert(s.hooks.spellTarget, "SpellTargetItem hook absent")
+    s.hooks.spellTarget("item:9001")
+    s.hooks.spellTarget("item:9002")
+    s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "cast", 13262)
+    s.slots = { { id = 10940, qty = 1 } }
+    s:event("LOOT_READY")
+
+    equal(f.DB.lastObservation, nil)
+    equal(f:GetDatabaseStats().unresolvedLootWindows, 1)
+    contains(table.concat(s.messages, "\n"), "target-rejected-multiple-input-items")
+end)
+
+test("disenchant target callback outside cursor-clear grace stays unresolved", function()
+    local f, s = setup("modern")
+    s.slots = { { id = 10940, qty = 1 } }
+    s:event("CURSOR_CHANGED")
+    s.cursorType = nil
+    s.cursorSpellId = nil
+    s:event("CURSOR_CHANGED")
+    s.now = s.now + 0.8
+    s:event("CURSOR_CHANGED")
+    s.now = s.now + 0.3
+    s.hooks.spellTarget("item:9001")
+    s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "cast", 13262)
+    s:event("LOOT_READY")
+
+    equal(f.DB.lastObservation, nil)
+    equal(f:GetDatabaseStats().unresolvedLootWindows, 1)
+    contains(table.concat(s.messages, "\n"), "target-rejected-no-recent-disenchant-cursor")
+end)
+
+test("loot ready before disenchant cast confirmation is not retroactively attributed", function()
+    local f, s = setup("modern")
+    s.slots = { { id = 10940, qty = 1 } }
+    s:event("CURSOR_CHANGED")
+    s.hooks.spellTarget("item:9001")
+
+    s:event("LOOT_READY")
+    equal(f.DB.lastObservation, nil)
+    equal(f:GetDatabaseStats().unresolvedLootWindows, 1)
+    contains(table.concat(s.messages, "\n"), "loot-before-cast-confirmation")
+
+    s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "cast", 13262)
+    s:event("LOOT_READY")
+    equal(f.DB.lastObservation, nil)
+    equal(f:GetDatabaseStats().unresolvedLootWindows, 1)
 end)
 
 test("disenchant stale item-target candidate cannot leak into later disenchant", function()
@@ -233,14 +382,18 @@ test("disenchant stale item-target candidate cannot leak into later disenchant",
     s:event("ITEM_LOCK_CHANGED", 0, 1)
     equal(f.PendingDisenchant.itemId, 9001)
 
-    -- Cursor end must invalidate that candidate before a later Disenchant.
+    -- The cursor end can precede the post-hook; a new cursor operation must
+    -- invalidate the old candidate before a later Disenchant.
+    s.cursorType = nil
     s.spellCanTargetItem = false
     s:event("CURSOR_CHANGED")
-    equal(f.PendingDisenchant, nil)
-    equal(f.DisenchantCursorActiveAt, nil)
+    equal(f.PendingDisenchant.itemId, 9001)
+    equal(f.DisenchantCursorActiveAt, 100)
 
     s.cursorSpellId = 13262
+    s.cursorType = "spell"
     s:event("CURSOR_CHANGED")
+    equal(f.PendingDisenchant, nil)
     s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "disenchant-cast", 13262)
     equal(f:GetActiveDisenchant(), nil)
 
@@ -266,7 +419,7 @@ test("disenchant stale item-target candidate cannot leak into later disenchant",
 
     contains(
         table.concat(s.messages, "\n"),
-        "disenchant item-target candidate cleared"
+        "disenchant-cursor-confirmed-by-spell-id"
     )
 end)
 
@@ -325,6 +478,7 @@ test("missing/expired disenchant targets never arm", function()
     local f, s = setup()
     f:ArmDisenchant()
     equal(f:GetActiveDisenchant(), nil)
+    contains(table.concat(s.messages, "\n"), "spell-succeeded-target-missing-cursor-not-detected")
     s:startDisenchant()
     s.now = 113
     f:ArmDisenchant()

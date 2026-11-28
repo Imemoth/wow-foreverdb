@@ -3,6 +3,12 @@ local _, FDB = ...
 local disenchantFrame
 
 local DISENCHANT_SPELL_ID = 13262
+local TARGET_WINDOW_SECONDS = 10
+local CURSOR_CLEAR_GRACE_SECONDS = 0.25
+
+local function trace(reason)
+    FDB:Debug("disenchant:", reason)
+end
 
 local function itemIdFromLink(link)
     if type(link) ~= "string" then return nil end
@@ -19,14 +25,36 @@ local function getContainerItemLink(bag, slot)
     end
 end
 
+local function getContainerItemId(bag, slot)
+    if C_Container and C_Container.GetContainerItemID then
+        return C_Container.GetContainerItemID(bag, slot)
+    end
+    if GetContainerItemID then
+        return GetContainerItemID(bag, slot)
+    end
+end
+
+local function itemIdFromTarget(item)
+    local itemId = tonumber(item) or itemIdFromLink(item)
+    if itemId then return itemId end
+
+    local getItemInfoInstant =
+        (C_Item and C_Item.GetItemInfoInstant)
+        or GetItemInfoInstant
+    if getItemInfoInstant and item ~= nil then
+        local ok, resolved = pcall(getItemInfoInstant, item)
+        if ok then return tonumber(resolved) end
+    end
+end
+
 local function getDisenchantCursor()
-    if not GetCursorInfo then return false end
+    if not GetCursorInfo then return false, "unavailable" end
 
     local cursorType, _, _, spellId =
         GetCursorInfo()
 
     if cursorType ~= "spell" then
-        return false
+        return false, cursorType and "other-cursor" or "empty"
     end
 
     if tonumber(spellId) == DISENCHANT_SPELL_ID then
@@ -48,12 +76,13 @@ local function getDisenchantCursor()
         return true, "item-target"
     end
 
-    return false
+    return false, "other-spell"
 end
 
 function FDB:RememberDisenchantTarget(bag, slot, origin)
     if type(bag) ~= "number"
         or type(slot) ~= "number" then
+        trace("target-rejected-invalid-container-location")
         return
     end
 
@@ -61,15 +90,63 @@ function FDB:RememberDisenchantTarget(bag, slot, origin)
     local activeAt = self.DisenchantCursorActiveAt
     local cursorMode = self.DisenchantCursorMode
 
-    if not activeAt or now - activeAt > 10 then
+    local age = activeAt and now - activeAt
+    local clearAge = self.DisenchantCursorEndedAt
+        and now - self.DisenchantCursorEndedAt
+    if not activeAt
+        or age > TARGET_WINDOW_SECONDS
+        or (clearAge and clearAge > CURSOR_CLEAR_GRACE_SECONDS) then
+        trace("target-rejected-no-recent-disenchant-cursor")
         return
     end
 
     local link = getContainerItemLink(bag, slot)
-    local itemId = itemIdFromLink(link)
+    local containerItemId = getContainerItemId(bag, slot)
+    local itemId = tonumber(containerItemId) or itemIdFromLink(link)
 
     if not itemId then
-        self:Debug("disenchant target missing item link", "bag", bag, "slot", slot)
+        trace("target-rejected-container-item-id-unavailable")
+        return
+    end
+
+    self:RememberDisenchantItem(itemId, link, origin, cursorMode, now)
+end
+
+function FDB:RememberDisenchantItem(item, link, origin, cursorMode, now)
+    now = now or (GetTime and GetTime() or 0)
+    local activeAt = self.DisenchantCursorActiveAt
+    cursorMode = cursorMode or self.DisenchantCursorMode
+    local age = activeAt and now - activeAt
+    local clearAge = self.DisenchantCursorEndedAt
+        and now - self.DisenchantCursorEndedAt
+
+    if not activeAt
+        or age > TARGET_WINDOW_SECONDS
+        or (clearAge and clearAge > CURSOR_CLEAR_GRACE_SECONDS) then
+        trace("target-rejected-no-recent-disenchant-cursor")
+        return
+    end
+
+    local itemId = tonumber(item) or itemIdFromLink(link)
+    if not itemId then
+        trace("target-rejected-item-id-unavailable")
+        return
+    end
+
+    if self.DisenchantTargetAmbiguousAt == activeAt then
+        trace("target-rejected-multiple-input-items")
+        return
+    end
+
+    local previous = self.PendingDisenchant
+    if previous then
+        if previous.itemId == itemId then
+            trace("duplicate-target-signal-same-input-item")
+            return
+        end
+        self.PendingDisenchant = nil
+        self.DisenchantTargetAmbiguousAt = activeAt
+        trace("target-rejected-multiple-input-items")
         return
     end
 
@@ -84,27 +161,38 @@ function FDB:RememberDisenchantTarget(bag, slot, origin)
         link = link,
         at = now,
         cursorMode = cursorMode,
+        origin = origin,
     }
-
-    self:Debug(
-        "disenchant target",
-        itemId,
-        name or "",
-        "via",
-        origin or "container-use"
-    )
+    trace(origin == "spell-target-item"
+        and "target-captured-spell-target-item"
+        or origin == "item-lock"
+        and "target-captured-item-lock"
+        or "target-captured-container-use")
 end
 
 function FDB:ArmDisenchant()
+    if self.DisenchantTargetAmbiguousAt
+        and self.DisenchantTargetAmbiguousAt == self.DisenchantCursorActiveAt then
+        trace("spell-succeeded-multiple-targets")
+        self.PendingDisenchant = nil
+        self.DisenchantTargetAmbiguousAt = nil
+        self.DisenchantCursorActiveAt = nil
+        self.DisenchantCursorEndedAt = nil
+        self.DisenchantCursorMode = nil
+        return
+    end
+
     local pending = self.PendingDisenchant
     if not pending then
-        self:Debug("disenchant succeeded without captured target")
+        trace(self.DisenchantCursorActiveAt
+            and "spell-succeeded-target-missing-target-hook-not-observed"
+            or "spell-succeeded-target-missing-cursor-not-detected")
         return
     end
 
     local now = GetTime and GetTime() or 0
     if now - (pending.at or 0) > 12 then
-        self:Debug("disenchant target expired before success", pending.itemId)
+        trace("target-expired-before-spell-success")
         self.PendingDisenchant = nil
         return
     end
@@ -113,8 +201,9 @@ function FDB:ArmDisenchant()
     self.ActiveDisenchant = pending
     self.PendingDisenchant = nil
     self.DisenchantCursorActiveAt = nil
+    self.DisenchantCursorEndedAt = nil
     self.DisenchantCursorMode = nil
-    self:Debug("disenchant armed", pending.itemId)
+    trace("target-armed-for-loot")
 end
 
 function FDB:GetActiveDisenchant()
@@ -123,7 +212,7 @@ function FDB:GetActiveDisenchant()
 
     local now = GetTime and GetTime() or pending.at
     if now - (pending.at or 0) > 20 then
-        self:Debug("disenchant active target expired before loot", pending.itemId)
+        trace("target-expired-before-loot")
         self.ActiveDisenchant = nil
         return nil
     end
@@ -132,13 +221,13 @@ function FDB:GetActiveDisenchant()
 end
 
 function FDB:ConsumeActiveDisenchant()
-    self:Debug("disenchant consumed", self.ActiveDisenchant and self.ActiveDisenchant.itemId or "?")
+    trace("target-consumed-by-loot-window")
     self.ActiveDisenchant = nil
 end
 
 local function hookContainerUse()
     if not hooksecurefunc then
-        FDB:Debug("disenchant hook unavailable: hooksecurefunc missing")
+        trace("hook-unavailable-hooksecurefunc")
         return
     end
 
@@ -154,11 +243,8 @@ local function hookContainerUse()
                 )
             end
         )
-        FDB:Debug("disenchant hook installed: C_Container.UseContainerItem")
-        return
-    end
-
-    if UseContainerItem then
+        trace("container-hook-installed")
+    elseif UseContainerItem then
         hooksecurefunc(
             "UseContainerItem",
             function(bag, slot)
@@ -169,9 +255,23 @@ local function hookContainerUse()
                 )
             end
         )
-        FDB:Debug("disenchant hook installed: UseContainerItem")
+        trace("container-hook-installed")
     else
-        FDB:Debug("disenchant hook unavailable: no container use API")
+        trace("container-hook-unavailable")
+    end
+
+    if SpellTargetItem then
+        hooksecurefunc("SpellTargetItem", function(item)
+            local itemId = itemIdFromTarget(item)
+            FDB:RememberDisenchantItem(
+                itemId,
+                type(item) == "string" and item or nil,
+                "spell-target-item"
+            )
+        end)
+        trace("spell-target-item-hook-installed")
+    else
+        trace("spell-target-item-hook-unavailable")
     end
 end
 
@@ -193,26 +293,40 @@ function FDB:InitializeDisenchantTracker()
                     getDisenchantCursor()
 
                 if active then
+                    -- A newly selected cursor begins a distinct targeting
+                    -- operation. Never carry a previous candidate forward.
+                    FDB.PendingDisenchant = nil
                     FDB.DisenchantCursorActiveAt =
                         GetTime and GetTime() or 0
+                    FDB.DisenchantCursorEndedAt = nil
+                    FDB.DisenchantTargetAmbiguousAt = nil
                     FDB.DisenchantCursorMode = mode
-                    FDB:Debug(
-                        "disenchant cursor detected",
-                        mode or "unknown"
-                    )
-                else
+                    trace(mode == "spell-id"
+                        and "disenchant-cursor-confirmed-by-spell-id"
+                        or "disenchant-cursor-candidate-item-targetable")
+                elseif mode == "empty" then
                     local pending = FDB.PendingDisenchant
-                    if pending
-                        and pending.cursorMode == "item-target" then
-                        FDB:Debug(
-                            "disenchant item-target candidate cleared",
-                            "cursor-ended",
-                            pending.itemId
-                        )
+                    if FDB.DisenchantCursorActiveAt
+                        and not FDB.DisenchantCursorEndedAt then
+                        -- The secure item-use API can synchronously clear the
+                        -- cursor before its hooksecurefunc post-hook runs.
+                        FDB.DisenchantCursorEndedAt =
+                            GetTime and GetTime() or 0
+                        trace(FDB.PendingDisenchant
+                            and "cursor-ended-after-target-awaiting-cast-confirmation"
+                            or "cursor-ended-awaiting-target-hook")
+                    end
+                elseif FDB.DisenchantCursorActiveAt then
+                    -- A non-empty cursor that is not this targeting spell
+                    -- means the player replaced/cancelled it.
+                    if FDB.PendingDisenchant then
                         FDB.PendingDisenchant = nil
+                        trace("target-cleared-by-unrelated-cursor")
                     end
                     FDB.DisenchantCursorActiveAt = nil
+                    FDB.DisenchantCursorEndedAt = nil
                     FDB.DisenchantCursorMode = nil
+                    FDB.DisenchantTargetAmbiguousAt = nil
                 end
                 return
             end
@@ -233,16 +347,13 @@ function FDB:InitializeDisenchantTracker()
             local completedSpellId = tonumber(spellId)
             if completedSpellId ~= DISENCHANT_SPELL_ID then
                 local pending = FDB.PendingDisenchant
-                if pending
-                    and pending.cursorMode == "item-target" then
-                    FDB:Debug(
-                        "disenchant item-target candidate cleared",
-                        event,
-                        completedSpellId or "?"
-                    )
+                if pending then
+                    trace("target-cleared-by-unrelated-spellcast")
                     FDB.PendingDisenchant = nil
                     FDB.DisenchantCursorActiveAt = nil
+                    FDB.DisenchantCursorEndedAt = nil
                     FDB.DisenchantCursorMode = nil
+                    FDB.DisenchantTargetAmbiguousAt = nil
                 end
                 return
             end
@@ -250,17 +361,21 @@ function FDB:InitializeDisenchantTracker()
             if event == "UNIT_SPELLCAST_SUCCEEDED" then
                 FDB:ArmDisenchant()
             else
-                FDB:Debug("disenchant cleared", event)
+                trace(event == "UNIT_SPELLCAST_FAILED"
+                    and "disenchant-cast-failed"
+                    or "disenchant-cast-interrupted")
                 FDB.PendingDisenchant = nil
                 FDB.ActiveDisenchant = nil
                 FDB.DisenchantCursorActiveAt = nil
+                FDB.DisenchantCursorEndedAt = nil
                 FDB.DisenchantCursorMode = nil
+                FDB.DisenchantTargetAmbiguousAt = nil
             end
         end
     )
 
     if not GetCursorInfo then
-        FDB:Debug("disenchant cursor unavailable: GetCursorInfo missing")
+        trace("cursor-api-unavailable")
     end
     hookContainerUse()
 end

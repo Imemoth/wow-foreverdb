@@ -5,6 +5,7 @@ _G[addonName] = FDB
 
 FDB.VERSION = "0.7.1-alpha"
 FDB.SCHEMA_VERSION = 9
+FDB.BUILD_MARKER = "disenchant-target-correlation-1"
 FDB.DEBUG = true
 
 local PREFIX = "|cff7dd3fcForeverDB|r"
@@ -24,6 +25,7 @@ function FDB:PrintStatus()
     local stats = self:GetDatabaseStats()
 
     print(PREFIX, self.VERSION)
+    print("build:", self.BUILD_MARKER or "standard")
     print("schema:", db.schemaVersion, "sources:", stats.sourceCount)
     print(
         "mob:", stats.byKind.mob or 0,
