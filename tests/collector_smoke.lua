@@ -30,6 +30,8 @@ local function setup(api)
         sourceName = "Test Herb Node",
         itemInfoAvailable = true,
         itemInfoName = "Test Input",
+        itemInfoRequests = {},
+        tooltipCallbacks = {},
     }
     local FDB = {}
     print = function(...)
@@ -102,10 +104,30 @@ local function setup(api)
     GetItemInfoInstant = function(item)
         return tonumber(item) or tonumber(type(item) == "string" and item:match("item:(%d+)"))
     end
+    local function mockItemId(item)
+        return tonumber(item)
+            or tonumber(type(item) == "string" and item:match("item:(%d+)"))
+    end
+    local function mockItemInfo(item)
+        if not state.itemInfoAvailable then return nil end
+        local itemId = mockItemId(item)
+        return state.itemInfoName, itemId and ("item:" .. itemId) or nil
+    end
     C_Item = {
         GetItemInfoInstant = function(item)
             if item == "Test Input" then return 9001 end
             return GetItemInfoInstant(item)
+        end,
+        GetItemInfo = function(item) return mockItemInfo(item) end,
+        GetItemNameByID = function(itemId)
+            if not state.itemInfoAvailable or tonumber(itemId) ~= mockItemId(itemId) then
+                return nil
+            end
+            return state.itemInfoName
+        end,
+        RequestLoadItemDataByID = function(itemId)
+            itemId = tonumber(itemId)
+            state.itemInfoRequests[itemId] = (state.itemInfoRequests[itemId] or 0) + 1
         end,
     }
     SpellTargetItem = function() end
@@ -116,12 +138,7 @@ local function setup(api)
     SpellCanTargetItemID = function()
         return false
     end
-    GetItemInfo = function(item)
-        if not state.itemInfoAvailable then return nil end
-        local itemId = tonumber(item)
-            or tonumber(type(item) == "string" and item:match("item:(%d+)"))
-        return state.itemInfoName, itemId and ("item:" .. itemId) or nil
-    end
+    GetItemInfo = function(item) return mockItemInfo(item) end
     local container = {
         UseContainerItem = function() end,
         GetContainerItemLink = function() return "item:" .. state.containerItemId end,
@@ -162,7 +179,7 @@ local function setup(api)
         return nil, item.name or "Test Output", item.qty, nil, nil, nil, false, nil
     end
     for _, file in ipairs({ "Core", "Database", "Exporter", "GeoDiagnostics", "LocationTracker",
-        "GatheringTracker", "SkinningTracker", "FishingPoolTracker", "DisenchantTracker", "LootTracker" }) do
+        "GatheringTracker", "SkinningTracker", "FishingPoolTracker", "DisenchantTracker", "LootTracker", "Tooltip" }) do
         assert(loadfile("addon/ForeverDB/" .. file .. ".lua"))("ForeverDB", FDB)
     end
     FDB:InitializeDatabase()
@@ -171,6 +188,14 @@ local function setup(api)
     FDB:InitializeFishingPoolTracker()
     FDB:InitializeDisenchantTracker()
     FDB:InitializeLootTracker()
+    TooltipDataProcessor = {
+        AddTooltipPostCall = function(tooltipType, callback)
+            state.tooltipCallbacks[tooltipType] = callback
+        end,
+    }
+    Enum = { TooltipDataType = { Unit = "unit", Item = "item" } }
+    IsAltKeyDown = function() return false end
+    FDB:InitializeTooltip()
     function state:startDisenchant()
         self:event("CURSOR_CHANGED")
         assert(self.hooks.use, "container hook absent")(0, 1)
@@ -235,7 +260,7 @@ test("herbalism identity, item aggregation, status/last and export", function()
     equal(f.PendingGathering, nil)
     equal(f:GetDatabaseStats().unresolvedLootWindows, 0)
     f:PrintStatus(); f:PrintLastObservation()
-    contains(table.concat(s.messages, "\n"), "geo-a-disenchant-correlation-4")
+    contains(table.concat(s.messages, "\n"), "geo-a-disenchant-correlation-5")
     contains(table.concat(s.messages, "\n"), "herbalism: 1")
     contains(table.concat(s.messages, "\n"), "last: herbalism gameobject 1618")
     contains(ForeverDB_Export, "B|gameobject|1618|0|herbalism|1")
@@ -670,7 +695,7 @@ test("status reports a distinguishable diagnostic build and debug state", functi
     local f, s = setup()
     f:PrintStatus()
     local output = table.concat(s.messages, "\n")
-    contains(output, "build: geo-a-disenchant-correlation-4 debug: on")
+    contains(output, "build: geo-a-disenchant-correlation-5 debug: on")
     contains(output, "schema: 11")
     contains(output, "0.7.3-alpha")
 end)
@@ -1601,61 +1626,193 @@ test("loot close invalidates an unconfirmed candidate", function()
     contains(table.concat(s.messages, "\n"), "target-candidate-cleared-by-loot-close")
 end)
 
-test("input item name is captured when cache information is immediately available", function()
+test("Forever C_Item API resolves a cached input name with no global GetItemInfo", function()
     local f, s = setup("modern")
-    s.itemInfoName = "Woolen Cape"
+    GetItemInfo = nil
+    s.containerItemId = 6269
+    s.itemInfoName = "Pioneer Trousers"
     s.slots = { { id = 10940, qty = 3 } }
     s.hooks.use(0, 1)
+    s:event("UNIT_SPELLCAST_START", "player", "named-input", 13262)
+    s.now = s.now + 3.1
     s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "named-input", 13262)
     s:event("LOOT_READY")
-    equal(f.DB.sources["item:9001"].name, "Woolen Cape")
+    equal(f.DB.sources["item:6269"].name, "Pioneer Trousers")
+    equal(f.DB.lastObservation.sourceName, "Pioneer Trousers")
+    equal(f.DB.sources["item:6269"].buckets.disenchant.observations, 1)
+    equal(f.DB.sources["item:6269"].buckets.disenchant.items["10940"].quantity, 3)
+    equal(f.DB.sources["item:9001"], nil)
+end)
+
+test("Forever C_Item API resolves Woolen Cape input item 2584 without the global API", function()
+    local f, s = setup("modern")
+    GetItemInfo = nil
+    s.containerItemId = 2584
+    s.itemInfoName = "Woolen Cape"
+    s.slots = { { id = 10940, qty = 1 } }
+    s.hooks.use(0, 1)
+    s:event("UNIT_SPELLCAST_START", "player", "woolen-cape", 13262)
+    s.now = s.now + 3
+    s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "woolen-cape", 13262)
+    s:event("LOOT_READY")
+    equal(f.DB.sources["item:2584"].name, "Woolen Cape")
     equal(f.DB.lastObservation.sourceName, "Woolen Cape")
 end)
 
-test("missing item cache keeps item ID fallback and exact delayed response resolves active candidate", function()
+test("GetItemNameByID is used when C_Item.GetItemInfo has no cached name", function()
     local f, s = setup("modern")
+    GetItemInfo = nil
+    s.containerItemId = 6269
+    s.itemInfoName = "Pioneer Trousers"
+    C_Item.GetItemInfo = function() return nil end
+    s.slots = { { id = 10940, qty = 1 } }
+    s.hooks.use(0, 1)
+    equal(f.PendingDisenchant.name, "Pioneer Trousers")
+    equal(s.itemInfoRequests[6269], nil)
+
+    s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "name-by-id", 13262)
+    s:event("LOOT_READY")
+    equal(f.DB.lastObservation.sourceName, "Pioneer Trousers")
+end)
+
+test("uncached item requests data and exact GET_ITEM_INFO_RECEIVED ID resolves active candidate", function()
+    local f, s = setup("modern")
+    GetItemInfo = nil
+    s.containerItemId = 6269
     s.itemInfoAvailable = false
     s.slots = { { id = 10940, qty = 1 } }
     s.hooks.use(0, 1)
     equal(f.PendingDisenchant.name, nil)
+    equal(s.itemInfoRequests[6269], 1)
 
     s.itemInfoAvailable = true
-    s.itemInfoName = "Woolen Cape"
-    s:event("GET_ITEM_INFO_RECEIVED", 9002, true)
+    s.itemInfoName = "Pioneer Trousers"
+    s:event("GET_ITEM_INFO_RECEIVED", 2584, true)
     equal(f.PendingDisenchant.name, nil)
-    s:event("GET_ITEM_INFO_RECEIVED", 9001, true)
-    equal(f.PendingDisenchant.name, "Woolen Cape")
-
+    s:event("UNIT_SPELLCAST_START", "player", "delayed-name-input", 13262)
+    s.now = s.now + 3.1
     s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "delayed-name-input", 13262)
+    equal(f.ActiveDisenchant.name, nil)
+    s:event("GET_ITEM_INFO_RECEIVED", 6269, true)
+    equal(f.ActiveDisenchant.name, "Pioneer Trousers")
+
     s:event("LOOT_READY")
-    equal(f.DB.sources["item:9001"].name, "Woolen Cape")
-    equal(f.DB.lastObservation.sourceName, "Woolen Cape")
+    equal(f.DB.sources["item:6269"].name, "Pioneer Trousers")
+    equal(f.DB.lastObservation.sourceName, "Pioneer Trousers")
 end)
 
-test("late item-cache response does not rewrite a consumed historical observation", function()
+test("ITEM_DATA_LOAD_RESULT also refreshes only its exact active input ID", function()
     local f, s = setup("modern")
+    GetItemInfo = nil
+    s.containerItemId = 6269
     s.itemInfoAvailable = false
     s.slots = { { id = 10940, qty = 1 } }
     s.hooks.use(0, 1)
-    s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "cache-after-loot", 13262)
-    s:event("LOOT_READY")
-    equal(f.DB.lastObservation.sourceName, "Item 9001")
-
+    s:event("UNIT_SPELLCAST_START", "player", "load-result-name", 13262)
+    s.now = s.now + 3.1
+    s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "load-result-name", 13262)
     s.itemInfoAvailable = true
-    s.itemInfoName = "Woolen Cape"
-    s:event("GET_ITEM_INFO_RECEIVED", 9001, true)
-    equal(f.DB.lastObservation.sourceName, "Item 9001")
-    equal(f.DB.sources["item:9001"].name, "Item 9001")
+    s.itemInfoName = "Pioneer Trousers"
+    s:event("ITEM_DATA_LOAD_RESULT", 6269, true)
+    equal(f.ActiveDisenchant.name, "Pioneer Trousers")
+    s:event("LOOT_READY")
+    equal(f.DB.lastObservation.sourceName, "Pioneer Trousers")
 end)
 
-test("item cache result link must match the captured input item ID", function()
+test("name fallback remains safe when the Forever item cache never resolves", function()
     local f, s = setup("modern")
-    s.itemInfoName = "Wrong Item"
-    GetItemInfo = function() return "Wrong Item", "item:9002" end
+    GetItemInfo = nil
+    C_Item.GetItemInfo = function() return nil end
+    C_Item.GetItemNameByID = function() return nil end
+    s.containerItemId = 6269
+    s.itemInfoAvailable = false
+    s.slots = { { id = 10940, qty = 2 } }
+    s.hooks.use(0, 1)
+    s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "name-unavailable", 13262)
+    s:event("LOOT_READY")
+    equal(f.DB.sources["item:6269"].name, "Item 6269")
+    equal(f.DB.lastObservation.sourceName, "Item 6269")
+    equal(f.DB.sources["item:6269"].buckets.disenchant.observations, 1)
+    equal(f.DB.sources["item:6269"].buckets.disenchant.items["10940"].quantity, 2)
+end)
+
+test("item cache link mismatch is rejected without changing captured item ID", function()
+    local f, s = setup("modern")
+    GetItemInfo = nil
+    C_Item.GetItemInfo = function() return "Wrong Item", "item:2584" end
+    C_Item.GetItemNameByID = function() return nil end
+    s.containerItemId = 6269
+    s.itemInfoName = "Pioneer Trousers"
     s.slots = { { id = 10940, qty = 1 } }
     s.hooks.use(0, 1)
-    equal(f.PendingDisenchant.itemId, 9001)
+    equal(f.PendingDisenchant.itemId, 6269)
     equal(f.PendingDisenchant.name, nil)
+end)
+
+test("read-time names resolve last observation and tooltip without mutating saved statistics", function()
+    local f, s = setup("modern")
+    GetItemInfo = nil
+    C_Item.GetItemInfo = function() return nil end
+    C_Item.GetItemNameByID = function(itemId)
+        return tonumber(itemId) == 6269 and "Pioneer Trousers" or nil
+    end
+    local source = {
+        sourceType = "item",
+        sourceId = 6269,
+        sourceLevel = 0,
+        name = "Item 6269",
+        buckets = {
+            disenchant = {
+                observations = 2,
+                items = {
+                    ["10940"] = {
+                        itemId = 10940,
+                        name = "Strange Dust",
+                        drops = 2,
+                        quantity = 6,
+                        questDrops = 0,
+                        questIds = {},
+                    },
+                },
+            },
+        },
+    }
+    f.DB.sources["item:6269"] = source
+    f.DB.lastObservation = {
+        kind = "disenchant",
+        sourceType = "item",
+        sourceId = 6269,
+        sourceName = "Item 6269",
+        itemKinds = 1,
+        totalQuantity = 6,
+    }
+    f:InvalidateItemSourceIndex()
+    local revision = f.DB.snapshotRevision
+    local observations = source.buckets.disenchant.observations
+    local drops = source.buckets.disenchant.items["10940"].drops
+    local quantity = source.buckets.disenchant.items["10940"].quantity
+    local materialSources = f:GetDatabaseStats().byKind.disenchant
+
+    f:PrintLastObservation()
+    contains(table.concat(s.messages, "\n"), "last: disenchant item 6269 Pioneer Trousers")
+
+    local tooltipLines = {}
+    local tooltip = {
+        AddLine = function(_, line) tooltipLines[#tooltipLines + 1] = line end,
+        AddDoubleLine = function(_, left, right)
+            tooltipLines[#tooltipLines + 1] = left .. " " .. right
+        end,
+    }
+    s.tooltipCallbacks.item(tooltip, { id = 10940 })
+    contains(table.concat(tooltipLines, "\n"), "Pioneer Trousers [Disenchant]")
+
+    equal(source.name, "Item 6269")
+    equal(f.DB.lastObservation.sourceName, "Item 6269")
+    equal(f.DB.snapshotRevision, revision)
+    equal(source.buckets.disenchant.observations, observations)
+    equal(source.buckets.disenchant.items["10940"].drops, drops)
+    equal(source.buckets.disenchant.items["10940"].quantity, quantity)
+    equal(f:GetDatabaseStats().byKind.disenchant, materialSources)
 end)
 
 test("target candidate without successful cast confirmation never records Disenchant", function()

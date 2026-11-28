@@ -92,20 +92,9 @@ local function itemIdFromLink(link)
     return tonumber(link:match("item:(%d+)"))
 end
 
-local function resolveItemName(link, itemId)
-    if not GetItemInfo then return nil end
-    local ok, name, resolvedLink = pcall(GetItemInfo, link or itemId)
-    if not ok or type(name) ~= "string" or name == "" then return nil end
-    if type(resolvedLink) == "string" then
-        local resolvedId = itemIdFromLink(resolvedLink)
-        if resolvedId and resolvedId ~= itemId then return nil end
-    end
-    return name
-end
-
 local function refreshCandidateName(candidate, itemId)
     if not candidate or candidate.itemId ~= itemId then return false end
-    local name = resolveItemName(candidate.link, candidate.itemId)
+    local name = FDB:ResolveItemName(candidate.itemId, candidate.link, false)
     if not name then return false end
     candidate.name = name
     return true
@@ -322,7 +311,7 @@ function FDB:RememberDisenchantItem(item, link, origin, cursorMode, now, callbac
     local function makeCandidate()
         return {
             itemId = itemId,
-            name = resolveItemName(link, itemId),
+            name = self:ResolveItemName(itemId, link, true),
             link = link,
             at = now,
             cursorMode = cursorMode,
@@ -568,6 +557,10 @@ function FDB:GetActiveDisenchant()
         return nil
     end
 
+    if not pending.name then
+        pending.name = self:ResolveItemName(pending.itemId, pending.link, true)
+    end
+
     return pending
 end
 
@@ -684,6 +677,7 @@ function FDB:InitializeDisenchantTracker()
     disenchantFrame:RegisterEvent("ITEM_LOCK_CHANGED")
     disenchantFrame:RegisterEvent("LOOT_CLOSED")
     disenchantFrame:RegisterEvent("GET_ITEM_INFO_RECEIVED")
+    disenchantFrame:RegisterEvent("ITEM_DATA_LOAD_RESULT")
     disenchantFrame:RegisterEvent("UNIT_SPELLCAST_START")
     disenchantFrame:RegisterEvent("UNIT_SPELLCAST_SUCCEEDED")
     disenchantFrame:RegisterEvent("UNIT_SPELLCAST_STOP")
@@ -694,7 +688,8 @@ function FDB:InitializeDisenchantTracker()
     disenchantFrame:SetScript(
         "OnEvent",
         function(_, event, unitTarget, arg2, arg3)
-            if event == "GET_ITEM_INFO_RECEIVED" then
+            if event == "GET_ITEM_INFO_RECEIVED"
+                or event == "ITEM_DATA_LOAD_RESULT" then
                 local itemId = tonumber(unitTarget)
                 if itemId and arg2 ~= false then
                     refreshActiveItemNames(itemId)

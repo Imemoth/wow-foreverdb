@@ -4,7 +4,7 @@ FDB = FDB or {}
 _G[addonName] = FDB
 
 FDB.VERSION = "0.7.3-alpha"
-FDB.BUILD_ID = "geo-a-disenchant-correlation-4"
+FDB.BUILD_ID = "geo-a-disenchant-correlation-5"
 FDB.SCHEMA_VERSION = 11
 -- The Companion's public ingestion contract remains schema 9; Geo A records
 -- are optional addon-export extensions until a later Companion phase parses them.
@@ -16,6 +16,79 @@ local PREFIX = "|cff7dd3fcForeverDB|r"
 function FDB:Debug(...)
     if not self.DEBUG then return end
     print(PREFIX, ...)
+end
+
+local function itemIdFromLink(link)
+    if type(link) ~= "string" then return nil end
+    return tonumber(link:match("item:(%d+)"))
+end
+
+local function validItemName(name, itemId)
+    if type(name) ~= "string" or name == "" then return false end
+    if name == ("Item " .. tostring(itemId))
+        or name == ("Item #" .. tostring(itemId)) then
+        return false
+    end
+    return true
+end
+
+local function itemInfoName(itemInfo, itemId)
+    local api = C_Item and C_Item.GetItemInfo
+    if type(api) ~= "function" then return nil end
+
+    local ok, name, link = pcall(api, itemInfo)
+    if not ok or not validItemName(name, itemId) then return nil end
+    if type(link) == "string" and link ~= "" then
+        local resolvedId = itemIdFromLink(link)
+        if not resolvedId or resolvedId ~= itemId then return nil end
+    end
+    return name
+end
+
+local function itemNameById(itemId)
+    local api = C_Item and C_Item.GetItemNameByID
+    if type(api) ~= "function" then return nil end
+
+    local ok, name = pcall(api, itemId)
+    if ok and validItemName(name, itemId) then return name end
+    return nil
+end
+
+function FDB:ResolveItemName(itemId, itemLink, requestIfMissing)
+    itemId = tonumber(itemId)
+    if not itemId or itemId <= 0 then return nil end
+
+    local linkedItemId = itemIdFromLink(itemLink)
+    if linkedItemId and linkedItemId ~= itemId then return nil end
+
+    local name = itemInfoName(itemLink or itemId, itemId)
+    if name then return name end
+
+    name = itemNameById(itemId)
+    if name then return name end
+
+    -- Keep compatibility with clients that expose only the legacy global.
+    if type(GetItemInfo) == "function" then
+        local ok, legacyName, legacyLink = pcall(GetItemInfo, itemLink or itemId)
+        if ok and validItemName(legacyName, itemId) then
+            if type(legacyLink) ~= "string" or legacyLink == "" then
+                return legacyName
+            end
+            local legacyItemId = itemIdFromLink(legacyLink)
+            if legacyItemId == itemId then return legacyName end
+        end
+    end
+
+    if requestIfMissing and C_Item
+        and type(C_Item.RequestLoadItemDataByID) == "function" then
+        self.ItemNameLoadRequests = self.ItemNameLoadRequests or {}
+        if not self.ItemNameLoadRequests[itemId] then
+            self.ItemNameLoadRequests[itemId] = true
+            pcall(C_Item.RequestLoadItemDataByID, itemId)
+        end
+    end
+
+    return nil
 end
 
 function FDB:PrintStatus()
@@ -55,13 +128,20 @@ function FDB:PrintLastObservation()
         return
     end
 
+    local sourceName = last.sourceName or ""
+    if last.kind == "disenchant" and last.sourceType == "item" then
+        sourceName = self:ResolveItemName(last.sourceId, nil, true)
+            or sourceName
+            or ("Item " .. tostring(last.sourceId))
+    end
+
     print(
         PREFIX,
         "last:",
         last.kind or "?",
         last.sourceType or "?",
         last.sourceId or "?",
-        last.sourceName or ""
+        sourceName
     )
     print(
         "items:", last.itemKinds or 0,

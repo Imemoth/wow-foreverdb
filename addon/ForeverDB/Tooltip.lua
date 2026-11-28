@@ -211,7 +211,8 @@ local function sourceDisplayName(source)
     end
 
     if source.kind == "disenchant" then
-        local item = source.sourceName
+        local item = FDB:ResolveItemName(source.sourceId, nil, true)
+            or source.sourceName
         if not item or item == "" then
             item = "Item #" .. tostring(source.sourceId)
         end

@@ -69,3 +69,30 @@ recording Strange Dust x3 exactly once. The v4 change specifically addresses
 late callback reuse and name-cache readiness. A single further live
 Disenchant is recommended to verify the v4 event lifecycle on the Forever
 client; it consumes one input item. No historical observations are changed.
+
+## v5 item-name resolution
+
+The v4 owner acceptance showed correct captured input IDs but fallback labels
+(`Item 2584` and `Item 6269`) on WoW Forever 1.60.1. The failure was the
+tracker's dependency on the global `GetItemInfo`, which is not reliably
+provided by this client. Build `geo-a-disenchant-correlation-5` resolves names
+through `C_Item.GetItemInfo` and `C_Item.GetItemNameByID` first, while keeping
+the global API only as a compatibility fallback. All API calls are protected
+and the returned item link, when supplied, must match the captured ID.
+
+For uncached data, the addon requests `C_Item.RequestLoadItemDataByID` once per
+item ID and listens for both `GET_ITEM_INFO_RECEIVED` and
+`ITEM_DATA_LOAD_RESULT`. A delayed result is accepted only for an exact ID
+match while that Disenchant candidate is still active. The item name is
+resolved before recording when the client provides it; otherwise the stable
+`Item <ID>` fallback is retained.
+
+`/fdb last` and material tooltips resolve historical fallback labels at read
+time. This display-only lookup does not rewrite SavedVariables, source-name
+metadata, counters, quantities, snapshot revisions, exports, or attribution.
+Localized client names are preserved; no English labels are embedded in the
+runtime. Simulated Lua 5.1/5.4 tests cover the modern API with the global
+function absent, immediate and delayed cache results, unavailable data,
+mismatched item links, and read-time resolution without statistics mutation.
+These tests do not replace the owner's installed-client name-resolution
+acceptance.
