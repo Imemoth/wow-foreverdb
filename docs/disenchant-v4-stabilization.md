@@ -96,3 +96,30 @@ function absent, immediate and delayed cache results, unavailable data,
 mismatched item links, and read-time resolution without statistics mutation.
 These tests do not replace the owner's installed-client name-resolution
 acceptance.
+
+## v6 context-aware debug output
+
+Build `geo-a-disenchant-correlation-6` separates raw event collection from debug
+presentation. Target callbacks and candidate reasons are kept only in a
+bounded, short-lived, in-memory buffer. They are emitted only when the addon
+observes a Disenchant spell cursor (spell ID 13262), a 13262 cast start,
+success, or failure/interruption event. Empty cursor changes, ordinary cursor
+classes, NPC/vendor interactions, unrelated spell casts, and unqualified bag
+or item-lock callbacks do not print Disenchant diagnostics.
+
+Verified-operation output deduplicates identical reasons and is capped per
+operation, and its context expires with the 8-second cast-lifecycle bound. The
+buffer is limited to 16 short-lived entries (each at most 240 characters) and
+is cleared on unrelated casts, loot close, debug-off, or expiry. Debug state is
+process-local and has no effect on event correlation, timers, candidate
+identity, item names, loot counting, geographic evidence, or SavedVariables.
+Debug OFF neither logs nor buffers. Candidate collection remains
+cursor-independent and the 13262 success requirement is unchanged.
+
+Lua 5.1/5.4 regression fixtures cover repeated unrelated empty cursor events,
+NPC/vendor/flight-master/quest interaction event simulations, ordinary bag and
+item-lock callbacks, cursorless successful Disenchant, failed/interrupted
+casts, duplicate notification suppression, repeated Disenchants, late item-lock
+rejection, and the existing Geo A/fishing and v5 item-name cases. These are
+simulated client events, not a substitute for the owner's LIVE normal-UI
+noise check or a new Disenchant acceptance.

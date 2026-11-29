@@ -260,7 +260,7 @@ test("herbalism identity, item aggregation, status/last and export", function()
     equal(f.PendingGathering, nil)
     equal(f:GetDatabaseStats().unresolvedLootWindows, 0)
     f:PrintStatus(); f:PrintLastObservation()
-    contains(table.concat(s.messages, "\n"), "geo-a-disenchant-correlation-5")
+    contains(table.concat(s.messages, "\n"), "geo-a-disenchant-correlation-6")
     contains(table.concat(s.messages, "\n"), "herbalism: 1")
     contains(table.concat(s.messages, "\n"), "last: herbalism gameobject 1618")
     contains(ForeverDB_Export, "B|gameobject|1618|0|herbalism|1")
@@ -695,7 +695,7 @@ test("status reports a distinguishable diagnostic build and debug state", functi
     local f, s = setup()
     f:PrintStatus()
     local output = table.concat(s.messages, "\n")
-    contains(output, "build: geo-a-disenchant-correlation-5 debug: on")
+    contains(output, "build: geo-a-disenchant-correlation-6 debug: on")
     contains(output, "schema: 11")
     contains(output, "0.7.3-alpha")
 end)
@@ -1314,7 +1314,6 @@ test("Disenchant candidate is accepted when cursor API is unavailable", function
     s:event("LOOT_READY")
 
     equal(f.DB.sources["item:9001"].buckets.disenchant.observations, 1)
-    contains(table.concat(s.messages, "\n"), "cursor-classification=unavailable")
     contains(table.concat(s.messages, "\n"), "cursor=unavailable")
 end)
 
@@ -1332,7 +1331,6 @@ test("Disenchant candidate survives an unrecognized cursor classification", func
 
     equal(f.DB.sources["item:9001"].buckets.disenchant.observations, 1)
     equal(f.DB.sources["item:9001"].buckets.disenchant.items["10940"].quantity, 2)
-    contains(table.concat(s.messages, "\n"), "cursor-classification=other-spell")
     contains(table.concat(s.messages, "\n"), "cursor-at-callback=other-spell")
 end)
 
@@ -1509,7 +1507,9 @@ test("late item-lock callback cannot replace a confirmed input", function()
 
     equal(f.DB.sources["item:9001"].buckets.disenchant.observations, 1)
     equal(f.DB.sources["item:9002"], nil)
-    contains(table.concat(s.messages, "\n"), "target-callback-rejected=confirmed-operation-pending-loot")
+    assert(not table.concat(s.messages, "\n"):find(
+        "target-callback-rejected=confirmed-operation-pending-loot", 1, true
+    ), "ordinary post-confirmation bag callbacks should not produce Disenchant debug")
 end)
 
 test("consumed item-lock callback cannot be reused as a later Disenchant candidate", function()
@@ -1533,7 +1533,7 @@ test("consumed item-lock callback cannot be reused as a later Disenchant candida
 
     equal(f.DB.sources["item:9001"].buckets.disenchant.observations, 1)
     equal(f:GetDatabaseStats().unresolvedLootWindows, 1)
-    contains(table.concat(s.messages, "\n"), "late-item-lock-after-consumed-operation")
+    assert(not table.concat(s.messages, "\n"):find("late-item-lock-after-consumed-operation", 1, true))
 end)
 
 test("two consecutive same-type Disenchants are separate input operations", function()
@@ -1579,7 +1579,7 @@ test("late item-lock after a rejected operation cannot seed a later cast", funct
 
     equal(f.DB.sources["item:9001"], nil)
     equal(f:GetDatabaseStats().unresolvedLootWindows, 1)
-    contains(table.concat(s.messages, "\n"), "late-item-lock-after-rejected-operation")
+    assert(not table.concat(s.messages, "\n"):find("late-item-lock-after-rejected-operation", 1, true))
 end)
 
 test("unrelated item-lock with no target operation cannot pair with Disenchant", function()
@@ -1595,7 +1595,7 @@ test("unrelated item-lock with no target operation cannot pair with Disenchant",
     s:event("LOOT_READY")
     equal(f.DB.sources["item:9001"], nil)
     equal(f:GetDatabaseStats().unresolvedLootWindows, 1)
-    contains(table.concat(s.messages, "\n"), "item-lock-without-active-target-operation")
+    assert(not table.concat(s.messages, "\n"):find("item-lock-without-active-target-operation", 1, true))
 end)
 
 test("pending candidates expire on update without waiting for another event", function()
@@ -1612,8 +1612,7 @@ test("pending candidates expire on update without waiting for another event", fu
     s:event("LOOT_READY")
     equal(f.DB.sources["item:9001"], nil)
     equal(f:GetDatabaseStats().unresolvedLootWindows, 1)
-    contains(table.concat(s.messages, "\n"), "target-candidate-expired-without-follow-up-event")
-    contains(table.concat(s.messages, "\n"), "late-item-lock-after-rejected-operation")
+    contains(table.concat(s.messages, "\n"), "spell-13262-cast-started; candidate=missing")
 end)
 
 test("loot close invalidates an unconfirmed candidate", function()
@@ -1623,7 +1622,9 @@ test("loot close invalidates an unconfirmed candidate", function()
     equal(f.PendingDisenchant, nil)
     s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "success-after-closed-operation", 13262)
     equal(f.ActiveDisenchant, nil)
-    contains(table.concat(s.messages, "\n"), "target-candidate-cleared-by-loot-close")
+    local messages = table.concat(s.messages, "\n")
+    assert(not messages:find("target-candidate-cleared-by-loot-close", 1, true))
+    contains(messages, "spell-13262-confirmed-without-target-candidate")
 end)
 
 test("Forever C_Item API resolves a cached input name with no global GetItemInfo", function()
@@ -1907,7 +1908,9 @@ test("cursorless item target followed by an unrelated spell cannot become Disenc
 
     equal(f.DB.lastObservation, nil)
     equal(f:GetDatabaseStats().unresolvedLootWindows, 1)
-    contains(table.concat(s.messages, "\n"), "unrelated-player-spellcast-cleared-target-candidate")
+    assert(not table.concat(s.messages, "\n"):find(
+        "unrelated-player-spellcast-cleared-target-candidate", 1, true
+    ), "unrelated spell interactions must not emit Disenchant debug")
 end)
 
 test("candidate expires before unrelated late Disenchant confirmation", function()
@@ -1935,7 +1938,9 @@ test("target callback is rejected when its recognized cursor window has expired"
 
     equal(f.DB.lastObservation, nil)
     equal(f:GetDatabaseStats().unresolvedLootWindows, 1)
-    contains(table.concat(s.messages, "\n"), "target-callback-rejected=expired-target-window")
+    local messages = table.concat(s.messages, "\n")
+    assert(not messages:find("target-callback-rejected=expired-target-window", 1, true))
+    contains(messages, "spell-13262-confirmed-without-target-candidate")
 end)
 
 test("disenchant diagnostics identify transitions without item or bag data", function()
@@ -1956,6 +1961,49 @@ test("disenchant diagnostics identify transitions without item or bag data", fun
     assert(not messages:find("10940", 1, true), "diagnostic leaked loot item ID")
     assert(not messages:find("Test Input", 1, true), "diagnostic leaked item name")
     assert(not messages:find("bag", 1, true), "diagnostic leaked bag details")
+end)
+
+test("unrelated cursor, NPC, vendor and ordinary inventory callbacks produce no Disenchant debug", function()
+    local f, s = setup("modern")
+    s.messages = {}
+    s.cursorType = nil
+    s.cursorSpellId = nil
+
+    -- Repeated empty cursor notifications also occur during ordinary UI use.
+    for _ = 1, 8 do s:event("CURSOR_CHANGED") end
+
+    -- Model ordinary vendor, flight-master, quest-NPC and inventory activity
+    -- using only the raw UI events consumed by this collector.
+    s.hooks.use(0, 1)
+    s:event("ITEM_LOCK_CHANGED", 0, 1)
+    for _ = 1, 4 do s:event("CURSOR_CHANGED") end
+
+    equal(f.PendingDisenchant ~= nil, true)
+    equal(table.concat(s.messages, "\n"):find("disenchant:", 1, true), nil)
+end)
+
+test("repeated verified cursor notifications emit one bounded Disenchant message", function()
+    local _, s = setup("modern")
+    s.messages = {}
+    for _ = 1, 8 do s:event("CURSOR_CHANGED") end
+    local output = table.concat(s.messages, "\n")
+    local _, count = output:gsub("cursor%-classification=spell%-id", "")
+    equal(count, 1)
+end)
+
+test("Debug OFF stays silent while raw and confirmed Disenchant events still collect", function()
+    local f, s = setup("modern")
+    s.messages = {}
+    f.DEBUG = false
+    s.slots = { { id = 10940, qty = 1 } }
+    s.hooks.use(0, 1)
+    s:event("UNIT_SPELLCAST_START", "player", "quiet-cast", 13262)
+    s.now = s.now + 3
+    s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "quiet-cast", 13262)
+    s:event("LOOT_READY")
+
+    equal(f.DB.sources["item:9001"].buckets.disenchant.observations, 1)
+    equal(table.concat(s.messages, "\n"):find("disenchant:", 1, true), nil)
 end)
 
 test("disenchant rejects ambiguous multiple input items for one target cursor", function()
@@ -1989,7 +2037,9 @@ test("disenchant target callback outside cursor-clear grace stays unresolved", f
 
     equal(f.DB.lastObservation, nil)
     equal(f:GetDatabaseStats().unresolvedLootWindows, 1)
-    contains(table.concat(s.messages, "\n"), "target-callback-rejected=expired-clear-grace")
+    local messages = table.concat(s.messages, "\n")
+    assert(not messages:find("target-callback-rejected=expired-clear-grace", 1, true))
+    contains(messages, "spell-13262-confirmed-without-target-candidate")
 end)
 
 test("loot ready before disenchant cast confirmation is not retroactively attributed", function()
@@ -2099,6 +2149,10 @@ test("failed/interrupted disenchant clears attribution", function()
         local f, s = setup()
         s:startDisenchant()
         s:event(event, "player", "cast", 13262)
+        local expected = event == "UNIT_SPELLCAST_INTERRUPTED"
+            and "disenchant-cast-interrupted"
+            or "disenchant-cast-failed"
+        contains(table.concat(s.messages, "\n"), expected)
         equal(f.PendingDisenchant, nil)
         equal(f:GetActiveDisenchant(), nil)
         equal(f.DisenchantCursorActiveAt, nil)

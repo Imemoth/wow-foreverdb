@@ -9,9 +9,69 @@ local CANDIDATE_FRESHNESS_SECONDS = 6
 local MAX_CAST_LIFETIME_SECONDS = 8
 local CONFIRMED_LOOT_WINDOW_SECONDS = 20
 local CLEANUP_INTERVAL_SECONDS = 0.25
+local DEBUG_BUFFER_LIMIT = 16
+local DEBUG_BUFFER_MAX_AGE_SECONDS = 10
+local DEBUG_OPERATION_WINDOW_SECONDS = MAX_CAST_LIFETIME_SECONDS
+local DEBUG_OPERATION_OUTPUT_LIMIT = 32
+local DEBUG_REASON_MAX_LENGTH = 240
 
-local function trace(reason)
+local function debugNow()
+    return GetTime and GetTime() or 0
+end
+
+local function clearDebugBuffer()
+    FDB.DisenchantDebugBuffer = nil
+end
+
+local function emitTrace(reason)
+    local operation = FDB.DisenchantDebugOperation
+    if not operation or operation.emitted[reason]
+        or operation.count >= DEBUG_OPERATION_OUTPUT_LIMIT then
+        return
+    end
+    operation.emitted[reason] = true
+    operation.count = operation.count + 1
     FDB:Debug("disenchant:", reason)
+end
+
+-- Raw callback diagnostics stay in bounded process-local memory until a
+-- verified Disenchant cursor or spell event establishes an operation. This
+-- function never reads or mutates collector/SavedVariables state.
+local function trace(reason, bufferBeforeConfirmation)
+    if FDB.DEBUG ~= true then
+        FDB.DisenchantDebugOperation = nil
+        clearDebugBuffer()
+        return
+    end
+    reason = tostring(reason or "unknown")
+    if #reason > DEBUG_REASON_MAX_LENGTH then
+        reason = reason:sub(1, DEBUG_REASON_MAX_LENGTH)
+    end
+
+    local now = debugNow()
+    local operation = FDB.DisenchantDebugOperation
+    if operation then
+        if now <= operation.expiresAt then
+            emitTrace(reason)
+            return
+        end
+        FDB.DisenchantDebugOperation = nil
+    end
+
+    if bufferBeforeConfirmation == false then return end
+    local buffer = FDB.DisenchantDebugBuffer or {}
+    FDB.DisenchantDebugBuffer = buffer
+    for index = #buffer, 1, -1 do
+        local entry = buffer[index]
+        local age = now - entry.at
+        if age < 0 or age > DEBUG_BUFFER_MAX_AGE_SECONDS then
+            table.remove(buffer, index)
+        elseif entry.reason == reason then
+            return
+        end
+    end
+    if #buffer >= DEBUG_BUFFER_LIMIT then table.remove(buffer, 1) end
+    buffer[#buffer + 1] = { at = now, reason = reason }
 end
 
 local function ageMilliseconds(startedAt, endedAt)
@@ -49,6 +109,9 @@ local function clearPendingDisenchant(reason)
     end
     FDB.PendingDisenchant = nil
     FDB.DisenchantTargetAmbiguousAt = nil
+    if not FDB.CastingDisenchant and not FDB.DisenchantDebugOperation then
+        clearDebugBuffer()
+    end
 end
 
 local function clearDisenchantCast(reason)
@@ -65,12 +128,70 @@ local function clearDisenchantCast(reason)
         end
     end
     FDB.CastingDisenchant = nil
+    if not FDB.DisenchantDebugOperation then clearDebugBuffer() end
 end
 
 local function isFreshCandidate(candidate, now)
     if not candidate or not candidate.at then return false end
     local age = now - candidate.at
     return age >= 0 and age <= CANDIDATE_FRESHNESS_SECONDS
+end
+
+local function beginDebugOperation(candidate)
+    if FDB.DEBUG ~= true then
+        FDB.DisenchantDebugOperation = nil
+        clearDebugBuffer()
+        return
+    end
+
+    local now = debugNow()
+    local current = FDB.DisenchantDebugOperation
+    if current and now <= current.expiresAt then return end
+
+    FDB.DisenchantDebugOperation = {
+        expiresAt = now + DEBUG_OPERATION_WINDOW_SECONDS,
+        emitted = {},
+        count = 0,
+    }
+
+    local buffer = FDB.DisenchantDebugBuffer or {}
+    if isFreshCandidate(candidate, now) then
+        for _, entry in ipairs(buffer) do
+            local age = now - entry.at
+            if age >= 0 and age <= DEBUG_BUFFER_MAX_AGE_SECONDS
+                and entry.reason ~= "cursor-classification=empty" then
+                emitTrace(entry.reason)
+            end
+        end
+    end
+    clearDebugBuffer()
+end
+
+local function endDebugOperation()
+    FDB.DisenchantDebugOperation = nil
+    clearDebugBuffer()
+end
+
+local function expireDebugDiagnostics(now)
+    if FDB.DEBUG ~= true then
+        FDB.DisenchantDebugOperation = nil
+        clearDebugBuffer()
+        return
+    end
+    local operation = FDB.DisenchantDebugOperation
+    if operation and now > operation.expiresAt then
+        FDB.DisenchantDebugOperation = nil
+    end
+
+    local buffer = FDB.DisenchantDebugBuffer
+    if not buffer then return end
+    for index = #buffer, 1, -1 do
+        local age = now - buffer[index].at
+        if age < 0 or age > DEBUG_BUFFER_MAX_AGE_SECONDS then
+            table.remove(buffer, index)
+        end
+    end
+    if #buffer == 0 then clearDebugBuffer() end
 end
 
 local function castEventIdentity(arg2, arg3)
@@ -108,7 +229,7 @@ local function refreshActiveItemNames(itemId)
         updated = true
     end
     if refreshCandidateName(FDB.ActiveDisenchant, itemId) then updated = true end
-    if updated then trace("input-item-name-resolved-for-active-operation") end
+    if updated then trace("input-item-name-resolved-for-active-operation", false) end
 end
 
 local function getContainerItemLink(bag, slot)
@@ -254,7 +375,6 @@ function FDB:RememberDisenchantItem(item, link, origin, cursorMode, now, callbac
     end
 
     if self.ActiveDisenchant then
-        trace("target-callback-rejected=confirmed-operation-pending-loot")
         return
     end
 
@@ -281,14 +401,6 @@ function FDB:RememberDisenchantItem(item, link, origin, cursorMode, now, callbac
             and clearAge <= CURSOR_CLEAR_GRACE_SECONDS
         if not sameContainerOperation and not castIsCurrent
             and not cursorIsCurrent and not cursorClearIsCurrent then
-            local last = self.LastConsumedDisenchant
-            if last and last.bag == targetBag and last.slot == targetSlot then
-                trace("target-callback-rejected=late-item-lock-after-consumed-operation")
-            elseif self.LastRejectedDisenchant then
-                trace("target-callback-rejected=late-item-lock-after-rejected-operation")
-            else
-                trace("target-callback-rejected=item-lock-without-active-target-operation")
-            end
             return
         end
     end
@@ -399,9 +511,14 @@ function FDB:BeginDisenchantCast(castGuid)
     local now = GetTime and GetTime() or 0
 
     if self.ActiveDisenchant then
-        trace("cast-start-rejected=confirmed-operation-pending-loot")
         return
     end
+
+    local diagnosticCandidate = self.PendingDisenchant
+    if not diagnosticCandidate and self.DisenchantTargetAmbiguousAt then
+        diagnosticCandidate = { at = self.DisenchantTargetAmbiguousAt }
+    end
+    beginDebugOperation(diagnosticCandidate)
 
     local priorCast = self.CastingDisenchant
     if priorCast then
@@ -460,11 +577,16 @@ end
 function FDB:ArmDisenchant(castGuid)
     local now = GetTime and GetTime() or 0
     if self.ActiveDisenchant then
-        trace("spell-13262-confirmed-duplicate-while-loot-pending")
         return
     end
 
     local casting = self.CastingDisenchant
+    local diagnosticCandidate = casting and casting.candidate
+        or self.PendingDisenchant
+    if not diagnosticCandidate and self.DisenchantTargetAmbiguousAt then
+        diagnosticCandidate = { at = self.DisenchantTargetAmbiguousAt }
+    end
+    beginDebugOperation(diagnosticCandidate)
     local candidate
     local correlation
     if casting then
@@ -548,7 +670,7 @@ function FDB:GetActiveDisenchant()
 
     local now = GetTime and GetTime() or pending.at
     if now - (pending.confirmedAt or pending.at or 0) > CONFIRMED_LOOT_WINDOW_SECONDS then
-        trace("target-expired-before-loot")
+        trace("target-expired-before-loot", false)
         self.LastRejectedDisenchant = {
             itemId = pending.itemId,
             at = now,
@@ -565,7 +687,7 @@ function FDB:GetActiveDisenchant()
 end
 
 function FDB:ConsumeActiveDisenchant()
-    trace("target-consumed-by-loot-window")
+    trace("target-consumed-by-loot-window", false)
     if self.ActiveDisenchant then
         self.LastConsumedDisenchant = {
             itemId = self.ActiveDisenchant.itemId,
@@ -595,7 +717,7 @@ local function cleanupExpiredDisenchantState(now)
     if active and (now < (active.confirmedAt or active.at or now)
         or now - (active.confirmedAt or active.at or now)
             > CONFIRMED_LOOT_WINDOW_SECONDS) then
-        trace("target-expired-before-loot")
+        trace("target-expired-before-loot", false)
         FDB.LastRejectedDisenchant = {
             itemId = active.itemId,
             at = now,
@@ -621,7 +743,7 @@ end
 
 local function hookContainerUse()
     if not hooksecurefunc then
-        trace("hook-unavailable-hooksecurefunc")
+        trace("hook-unavailable-hooksecurefunc", false)
         return
     end
 
@@ -637,7 +759,7 @@ local function hookContainerUse()
                 )
             end
         )
-        trace("container-hook-installed")
+        trace("container-hook-installed", false)
     elseif UseContainerItem then
         hooksecurefunc(
             "UseContainerItem",
@@ -649,9 +771,9 @@ local function hookContainerUse()
                 )
             end
         )
-        trace("container-hook-installed")
+        trace("container-hook-installed", false)
     else
-        trace("container-hook-unavailable")
+        trace("container-hook-unavailable", false)
     end
 
     if SpellTargetItem then
@@ -663,9 +785,9 @@ local function hookContainerUse()
                 "spell-target-item"
             )
         end)
-        trace("spell-target-item-hook-installed")
+        trace("spell-target-item-hook-installed", false)
     else
-        trace("spell-target-item-hook-unavailable")
+        trace("spell-target-item-hook-unavailable", false)
     end
 end
 
@@ -703,17 +825,29 @@ function FDB:InitializeDisenchantTracker()
                     clearDisenchantCast("cast-cleared-by-loot-close")
                 end
                 clearCursorOperation()
+                endDebugOperation()
                 return
             end
 
             if event == "CURSOR_CHANGED" then
                 local active, mode =
                     getDisenchantCursor()
+                local newVerifiedCursor = mode == "spell-id"
+                    and (FDB.DisenchantCursorActiveAt == nil
+                        or FDB.DisenchantCursorEndedAt ~= nil)
                 FDB.DisenchantCursorMode = mode
                 FDB.DisenchantLastCursorClassification = mode
                 FDB.DisenchantCursorClassificationAt =
                     GetTime and GetTime() or 0
-                trace("cursor-classification=" .. tostring(mode or "unknown"))
+
+                if newVerifiedCursor then
+                    beginDebugOperation(FDB.PendingDisenchant)
+                    trace("cursor-classification=spell-id")
+                elseif (mode == "item-target" or mode == "other-spell")
+                    and (FDB.PendingDisenchant or FDB.CastingDisenchant
+                        or FDB.DisenchantCursorActiveAt) then
+                    trace("cursor-classification=" .. mode)
+                end
 
                 if active then
                     -- If the item callback ran before this client reported
@@ -737,7 +871,7 @@ function FDB:InitializeDisenchantTracker()
                     FDB.DisenchantCursorActiveAt =
                         GetTime and GetTime() or 0
                     FDB.DisenchantCursorEndedAt = nil
-                    if mode == "spell-id" then
+                    if mode == "spell-id" and newVerifiedCursor then
                         trace("disenchant-cursor-confirmed-by-spell-id")
                     elseif mode == "item-target" then
                         trace("disenchant-cursor-candidate-item-targetable")
@@ -752,6 +886,10 @@ function FDB:InitializeDisenchantTracker()
                         trace("cursor-ended; candidate="
                             .. (FDB.PendingDisenchant and "present" or "missing"))
                     end
+                    if not FDB.PendingDisenchant and not FDB.CastingDisenchant
+                        and not FDB.DisenchantCursorActiveAt then
+                        clearDebugBuffer()
+                    end
                 elseif FDB.DisenchantCursorActiveAt or FDB.PendingDisenchant
                     or FDB.CastingDisenchant then
                     -- A non-empty cursor that is not this targeting spell
@@ -760,6 +898,7 @@ function FDB:InitializeDisenchantTracker()
                     clearDisenchantCast("cast-cleared-by-unrelated-cursor")
                     clearCursorOperation()
                 end
+                if newVerifiedCursor then endDebugOperation() end
                 return
             end
 
@@ -782,10 +921,10 @@ function FDB:InitializeDisenchantTracker()
                 if completedSpellId == DISENCHANT_SPELL_ID then
                     FDB:BeginDisenchantCast(castGuid)
                 elseif FDB.PendingDisenchant or FDB.CastingDisenchant then
-                    trace("unrelated-player-spellcast-start-cleared-disenchant-candidate")
                     clearPendingDisenchant("target-candidate-cleared-by-unrelated-spellcast-start")
                     clearDisenchantCast("target-candidate-cleared-by-unrelated-spellcast-start")
                     clearCursorOperation()
+                    endDebugOperation()
                 end
                 return
             end
@@ -818,20 +957,23 @@ function FDB:InitializeDisenchantTracker()
                     -- Some client builds may deliver a terminal event after
                     -- the success event. A confirmed loot candidate is already
                     -- authoritative and must not be revoked by that ordering.
-                    trace("cast-terminal-event-after-confirmation-ignored")
                     return
                 end
                 if matchesCasting or completedSpellId == DISENCHANT_SPELL_ID then
+                    beginDebugOperation(
+                        casting and casting.candidate or FDB.PendingDisenchant
+                    )
                     trace(event == "UNIT_SPELLCAST_INTERRUPTED"
                         and "disenchant-cast-interrupted"
                         or "disenchant-cast-failed")
                     clearDisenchantCast("target-candidate-cleared-by-failed-cast")
                     clearPendingDisenchant("target-candidate-cleared-by-failed-cast")
                     clearCursorOperation()
+                    endDebugOperation()
                 elseif FDB.PendingDisenchant then
-                    trace("unrelated-player-spellcast-failure-cleared-target-candidate")
                     clearPendingDisenchant()
                     clearCursorOperation()
+                    endDebugOperation()
                 end
                 return
             end
@@ -839,12 +981,12 @@ function FDB:InitializeDisenchantTracker()
             if event == "UNIT_SPELLCAST_SUCCEEDED" then
                 if completedSpellId == DISENCHANT_SPELL_ID then
                     FDB:ArmDisenchant(castGuid)
+                    endDebugOperation()
                 elseif FDB.PendingDisenchant or FDB.CastingDisenchant then
-                    trace("unrelated-player-spellcast-cleared-target-candidate; cursor="
-                        .. cursorClassification())
                     clearPendingDisenchant("target-candidate-cleared-by-unrelated-spellcast-success")
                     clearDisenchantCast("target-candidate-cleared-by-unrelated-spellcast-success")
                     clearCursorOperation()
+                    endDebugOperation()
                 end
             end
         end
@@ -855,11 +997,13 @@ function FDB:InitializeDisenchantTracker()
         cleanupElapsed = cleanupElapsed + (tonumber(elapsed) or 0)
         if cleanupElapsed < CLEANUP_INTERVAL_SECONDS then return end
         cleanupElapsed = cleanupElapsed - CLEANUP_INTERVAL_SECONDS
-        cleanupExpiredDisenchantState(GetTime and GetTime() or 0)
+        local now = GetTime and GetTime() or 0
+        expireDebugDiagnostics(now)
+        cleanupExpiredDisenchantState(now)
     end)
 
     if not GetCursorInfo then
-        trace("cursor-api-unavailable")
+        trace("cursor-api-unavailable", false)
     end
     hookContainerUse()
 end
