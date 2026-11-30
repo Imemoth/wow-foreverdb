@@ -18,14 +18,20 @@ local function setup(api)
         frames = {},
         messages = {},
         slots = {},
+        containerItemId = 9001,
         hooks = {},
         cursorSpellId = 13262,
+        cursorType = "spell",
         spellCanTargetItem = false,
         mapId = 42,
         parentMapId = 1,
         zoneName = "Test Zone",
         mapName = "Test Zone",
         sourceName = "Test Herb Node",
+        itemInfoAvailable = true,
+        itemInfoName = "Test Input",
+        itemInfoRequests = {},
+        tooltipCallbacks = {},
     }
     local FDB = {}
     print = function(...)
@@ -93,19 +99,51 @@ local function setup(api)
         return spellId == 7620 and "Fishing" or "Localized gathering spell"
     end }
     GetCursorInfo = function()
-        return "spell", nil, nil, state.cursorSpellId
+        return state.cursorType, nil, nil, state.cursorSpellId
     end
+    GetItemInfoInstant = function(item)
+        return tonumber(item) or tonumber(type(item) == "string" and item:match("item:(%d+)"))
+    end
+    local function mockItemId(item)
+        return tonumber(item)
+            or tonumber(type(item) == "string" and item:match("item:(%d+)"))
+    end
+    local function mockItemInfo(item)
+        if not state.itemInfoAvailable then return nil end
+        local itemId = mockItemId(item)
+        return state.itemInfoName, itemId and ("item:" .. itemId) or nil
+    end
+    C_Item = {
+        GetItemInfoInstant = function(item)
+            if item == "Test Input" then return 9001 end
+            return GetItemInfoInstant(item)
+        end,
+        GetItemInfo = function(item) return mockItemInfo(item) end,
+        GetItemNameByID = function(itemId)
+            if not state.itemInfoAvailable or tonumber(itemId) ~= mockItemId(itemId) then
+                return nil
+            end
+            return state.itemInfoName
+        end,
+        RequestLoadItemDataByID = function(itemId)
+            itemId = tonumber(itemId)
+            state.itemInfoRequests[itemId] = (state.itemInfoRequests[itemId] or 0) + 1
+        end,
+    }
+    SpellTargetItem = function() end
+    state.originalSpellTargetItem = SpellTargetItem
     SpellCanTargetItem = function()
         return state.spellCanTargetItem
     end
     SpellCanTargetItemID = function()
         return false
     end
-    GetItemInfo = function() return "Test Input" end
+    GetItemInfo = function(item) return mockItemInfo(item) end
     local container = {
         UseContainerItem = function() end,
-        GetContainerItemLink = function() return "item:9001" end,
+        GetContainerItemLink = function() return "item:" .. state.containerItemId end,
     }
+    state.originalContainerUseItem = container.UseContainerItem
     C_Container, UseContainerItem, GetContainerItemLink = nil, nil, nil
     if api == "legacy" then
         UseContainerItem = container.UseContainerItem
@@ -114,8 +152,13 @@ local function setup(api)
         C_Container = container
     end
     hooksecurefunc = function(owner, name, callback)
-        if type(owner) == "string" then state.hooks.use = name
-        else state.hooks.use = callback end
+        local hookName = type(owner) == "string" and owner or name
+        local hookCallback = type(owner) == "string" and name or callback
+        if hookName == "UseContainerItem" then
+            state.hooks.use = hookCallback
+        elseif hookName == "SpellTargetItem" then
+            state.hooks.spellTarget = hookCallback
+        end
     end
     GetNumLootItems = function() return #state.slots end
     GetLootSourceInfo = function(slot)
@@ -136,7 +179,7 @@ local function setup(api)
         return nil, item.name or "Test Output", item.qty, nil, nil, nil, false, nil
     end
     for _, file in ipairs({ "Core", "Database", "Exporter", "GeoDiagnostics", "LocationTracker",
-        "GatheringTracker", "SkinningTracker", "FishingPoolTracker", "DisenchantTracker", "LootTracker" }) do
+        "GatheringTracker", "SkinningTracker", "FishingPoolTracker", "DisenchantTracker", "LootTracker", "Tooltip" }) do
         assert(loadfile("addon/ForeverDB/" .. file .. ".lua"))("ForeverDB", FDB)
     end
     FDB:InitializeDatabase()
@@ -145,6 +188,14 @@ local function setup(api)
     FDB:InitializeFishingPoolTracker()
     FDB:InitializeDisenchantTracker()
     FDB:InitializeLootTracker()
+    TooltipDataProcessor = {
+        AddTooltipPostCall = function(tooltipType, callback)
+            state.tooltipCallbacks[tooltipType] = callback
+        end,
+    }
+    Enum = { TooltipDataType = { Unit = "unit", Item = "item" } }
+    IsAltKeyDown = function() return false end
+    FDB:InitializeTooltip()
     function state:startDisenchant()
         self:event("CURSOR_CHANGED")
         assert(self.hooks.use, "container hook absent")(0, 1)
@@ -209,6 +260,7 @@ test("herbalism identity, item aggregation, status/last and export", function()
     equal(f.PendingGathering, nil)
     equal(f:GetDatabaseStats().unresolvedLootWindows, 0)
     f:PrintStatus(); f:PrintLastObservation()
+    contains(table.concat(s.messages, "\n"), "geo-a-disenchant-correlation-6")
     contains(table.concat(s.messages, "\n"), "herbalism: 1")
     contains(table.concat(s.messages, "\n"), "last: herbalism gameobject 1618")
     contains(ForeverDB_Export, "B|gameobject|1618|0|herbalism|1")
@@ -643,7 +695,9 @@ test("status reports a distinguishable diagnostic build and debug state", functi
     local f, s = setup()
     f:PrintStatus()
     local output = table.concat(s.messages, "\n")
-    contains(output, "build: geo-a-fishing-event-order-3 debug: on")
+    contains(output, "build: geo-a-disenchant-correlation-6 debug: on")
+    contains(output, "schema: 11")
+    contains(output, "0.7.3-alpha")
 end)
 
 test("zero-drop fishing retains one Unknown observation with no invented items", function()
@@ -1155,16 +1209,854 @@ test("disenchant combined-bag path captures target from item lock without cursor
     equal(f.ActiveDisenchant, nil)
     contains(
         table.concat(s.messages, "\n"),
-        "disenchant cursor detected item-target"
+        "disenchant-cursor-candidate-item-targetable"
     )
     contains(
         table.concat(s.messages, "\n"),
-        "disenchant target 9001 Test Input via item-lock"
+        "target-candidate-captured; callback=item-lock"
     )
     contains(
         table.concat(s.messages, "\n"),
-        "disenchant armed 9001"
+        "target-armed-for-loot"
     )
+end)
+
+test("disenchant secure item-target path survives cursor-clear-before-target ordering", function()
+    local f, s = setup("modern")
+    s.slots = { { id = 10940, qty = 2 } }
+    assert(s.hooks.spellTarget, "SpellTargetItem hook absent")
+
+    s:event("CURSOR_CHANGED")
+    s.cursorType = nil
+    s.cursorSpellId = nil
+    s:event("CURSOR_CHANGED")
+    s.hooks.spellTarget("Test Input")
+    s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "cast", 13262)
+    s:event("LOOT_READY")
+
+    local b = f.DB.sources["item:9001"].buckets.disenchant
+    equal(b.observations, 1)
+    equal(b.items["10940"].quantity, 2)
+    equal(f:GetDatabaseStats().unresolvedLootWindows, 0)
+end)
+
+test("Combined Backpack targeting records one Disenchant observation without replacing secure APIs", function()
+    local f, s = setup("modern")
+    s.slots = { { id = 10940, qty = 2 } }
+    s:event("CURSOR_CHANGED")
+
+    -- UseContainerItem's original secure call can clear the cursor before its
+    -- hooksecurefunc post-hook runs.
+    s.cursorType = nil
+    s.cursorSpellId = nil
+    s:event("CURSOR_CHANGED")
+    s.hooks.use(0, 1)
+    s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "cast", 13262)
+    s:event("LOOT_READY")
+    s:event("LOOT_READY")
+
+    equal(f.DB.sources["item:9001"].buckets.disenchant.observations, 1)
+    equal(f.DB.sources["item:9001"].buckets.disenchant.items["10940"].quantity, 2)
+    equal(s.originalContainerUseItem, C_Container.UseContainerItem)
+    equal(s.originalSpellTargetItem, SpellTargetItem)
+    equal(f:GetDatabaseStats().unresolvedLootWindows, 0)
+end)
+
+test("disenchant secure item-target path survives target-before-cursor-clear ordering", function()
+    local f, s = setup("modern")
+    s.slots = { { id = 10940, qty = 2 } }
+    assert(s.hooks.spellTarget, "SpellTargetItem hook absent")
+
+    s:event("CURSOR_CHANGED")
+    s.hooks.spellTarget("item:9001")
+    s.cursorType = nil
+    s.cursorSpellId = nil
+    s:event("CURSOR_CHANGED")
+    s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "cast", 13262)
+    s:event("LOOT_READY")
+
+    local b = f.DB.sources["item:9001"].buckets.disenchant
+    equal(b.observations, 1)
+    equal(f:GetDatabaseStats().unresolvedLootWindows, 0)
+end)
+
+test("Disenchant candidate is accepted without any recognized cursor event", function()
+    local f, s = setup("modern")
+    s.slots = { { id = 10940, qty = 3 } }
+    assert(s.hooks.spellTarget, "SpellTargetItem hook absent")
+
+    -- Some client paths report the secure item target without a usable
+    -- CURSOR_CHANGED classification. Exact spell confirmation remains required.
+    s.hooks.spellTarget("item:9001")
+    s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "cast", 13262)
+    s:event("LOOT_READY")
+    s:event("LOOT_READY")
+
+    local b = f.DB.sources["item:9001"].buckets.disenchant
+    equal(b.observations, 1)
+    equal(b.items["10940"].quantity, 3)
+    equal(f:GetDatabaseStats().unresolvedLootWindows, 0)
+    local messages = table.concat(s.messages, "\n")
+    contains(messages, "target-callback=spell-target-item; cursor=not-observed")
+    contains(messages, "spell-13262-confirmed; correlation=bounded-fallback; callback=spell-target-item")
+    contains(messages, "correlation=bounded-fallback")
+end)
+
+test("Disenchant candidate is accepted when cursor API is unavailable", function()
+    local f, s = setup("modern")
+    s.slots = { { id = 10940, qty = 1 } }
+    GetCursorInfo = nil
+    assert(s.hooks.spellTarget, "SpellTargetItem hook absent")
+
+    s:event("CURSOR_CHANGED")
+    s.hooks.spellTarget("item:9001")
+    s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "cast", 13262)
+    s:event("LOOT_READY")
+
+    equal(f.DB.sources["item:9001"].buckets.disenchant.observations, 1)
+    contains(table.concat(s.messages, "\n"), "cursor=unavailable")
+end)
+
+test("Disenchant candidate survives an unrecognized cursor classification", function()
+    local f, s = setup("modern")
+    s.slots = { { id = 10940, qty = 2 } }
+    s.cursorSpellId = 7418
+    s.spellCanTargetItem = false
+    assert(s.hooks.spellTarget, "SpellTargetItem hook absent")
+
+    s:event("CURSOR_CHANGED")
+    s.hooks.spellTarget("item:9001")
+    s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "cast", 13262)
+    s:event("LOOT_READY")
+
+    equal(f.DB.sources["item:9001"].buckets.disenchant.observations, 1)
+    equal(f.DB.sources["item:9001"].buckets.disenchant.items["10940"].quantity, 2)
+    contains(table.concat(s.messages, "\n"), "cursor-at-callback=other-spell")
+end)
+
+test("cast-aware Disenchant accepts 3134ms and 3178ms target-to-success intervals", function()
+    for _, interval in ipairs({ 3.134, 3.178 }) do
+        local f, s = setup("modern")
+        s.slots = { { id = 10940, qty = 3 } }
+        s:startDisenchant()
+        s.now = s.now + 0.02
+        s:event("UNIT_SPELLCAST_START", "player", "private-cast-token", 13262)
+        s.now = s.now + interval - 0.02
+        s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "private-cast-token", 13262)
+        s:event("LOOT_READY")
+
+        local b = f.DB.sources["item:9001"].buckets.disenchant
+        equal(b.observations, 1)
+        equal(b.items["10940"].quantity, 3)
+        equal(f:GetDatabaseStats().unresolvedLootWindows, 0)
+        contains(table.concat(s.messages, "\n"), "spell-13262-cast-started")
+        contains(table.concat(s.messages, "\n"), "correlation=cast-start")
+        assert(not table.concat(s.messages, "\n"):find("private-cast-token", 1, true),
+            "cast GUID must not appear in diagnostics")
+    end
+end)
+
+test("cast-aware Disenchant accepts a three-second cast without cursor recognition", function()
+    local f, s = setup("modern")
+    s.cursorType = nil
+    s.cursorSpellId = nil
+    s.slots = { { id = 10940, qty = 2 } }
+    s.hooks.use(0, 1)
+    s.now = s.now + 0.01
+    s:event("UNIT_SPELLCAST_START", "player", "cast-no-cursor", 13262)
+    s.now = s.now + 3.178
+    s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "cast-no-cursor", 13262)
+    s:event("LOOT_READY")
+
+    equal(f.DB.sources["item:9001"].buckets.disenchant.observations, 1)
+    equal(f.DB.sources["item:9001"].buckets.disenchant.items["10940"].quantity, 2)
+    equal(f:GetDatabaseStats().unresolvedLootWindows, 0)
+    contains(table.concat(s.messages, "\n"), "cursor=not-observed")
+end)
+
+test("a target callback delivered during an active Disenchant cast joins only that cast", function()
+    local f, s = setup("modern")
+    s.slots = { { id = 10940, qty = 2 } }
+    s:event("UNIT_SPELLCAST_START", "player", "late-target-cast", 13262)
+    s.hooks.use(0, 1)
+    s.now = s.now + 3.178
+    s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "late-target-cast", 13262)
+    s:event("LOOT_READY")
+
+    equal(f.DB.sources["item:9001"].buckets.disenchant.observations, 1)
+    equal(f.DB.sources["item:9001"].buckets.disenchant.items["10940"].quantity, 2)
+    contains(table.concat(s.messages, "\n"), "target-candidate-attached-to-cast")
+end)
+
+test("missing cast-start uses the bounded six-second fallback", function()
+    for _, interval in ipairs({ 3.178, 6 }) do
+        local f, s = setup("modern")
+        s.slots = { { id = 10940, qty = 1 } }
+        s.hooks.use(0, 1)
+        s.now = s.now + interval
+        s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "fallback-cast", 13262)
+        s:event("LOOT_READY")
+
+        equal(f.DB.sources["item:9001"].buckets.disenchant.observations, 1)
+        contains(table.concat(s.messages, "\n"), "correlation=bounded-fallback")
+    end
+end)
+
+test("candidate beyond the fallback deadline and 52-second stale candidate are rejected", function()
+    for _, age in ipairs({ 6.001, 52.108 }) do
+        local f, s = setup("modern")
+        s.hooks.use(0, 1)
+        s.now = s.now + age
+        s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "late-cast", 13262)
+        s.slots = { { id = 10940, qty = 1 } }
+        s:event("LOOT_READY")
+
+        equal(f.DB.lastObservation, nil)
+        equal(f:GetDatabaseStats().unresolvedLootWindows, 1)
+        contains(table.concat(s.messages, "\n"), "candidate-rejected=expired-target-window")
+    end
+end)
+
+test("cast-start lifetime is bounded independently of target freshness", function()
+    local boundary, boundaryState = setup("modern")
+    boundaryState.hooks.use(0, 1)
+    boundaryState.now = boundaryState.now + 0.05
+    boundaryState:event("UNIT_SPELLCAST_START", "player", "boundary-cast", 13262)
+    boundaryState.now = boundaryState.now + 8
+    boundaryState:event("UNIT_SPELLCAST_SUCCEEDED", "player", "boundary-cast", 13262)
+    boundaryState.slots = { { id = 10940, qty = 1 } }
+    boundaryState:event("LOOT_READY")
+    equal(boundary.DB.sources["item:9001"].buckets.disenchant.observations, 1)
+
+    local f, s = setup("modern")
+    s.hooks.use(0, 1)
+    s.now = s.now + 0.05
+    s:event("UNIT_SPELLCAST_START", "player", "too-long-cast", 13262)
+    s.now = s.now + 8.001
+    s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "too-long-cast", 13262)
+    s.slots = { { id = 10940, qty = 1 } }
+    s:event("LOOT_READY")
+
+    equal(f.DB.lastObservation, nil)
+    equal(f:GetDatabaseStats().unresolvedLootWindows, 1)
+    contains(table.concat(s.messages, "\n"), "cast-rejected=expired-cast-lifetime")
+end)
+
+test("cast GUID mismatch cannot confirm another Disenchant operation", function()
+    local f, s = setup("modern")
+    s.slots = { { id = 10940, qty = 1 } }
+    s:startDisenchant()
+    s:event("UNIT_SPELLCAST_START", "player", "cast-one", 13262)
+    s.now = s.now + 3.1
+    s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "cast-two", 13262)
+    s:event("LOOT_READY")
+
+    equal(f.DB.lastObservation, nil)
+    equal(f:GetDatabaseStats().unresolvedLootWindows, 1)
+    contains(table.concat(s.messages, "\n"), "cast-rejected=cast-identity-mismatch")
+end)
+
+test("interrupted, failed, and unrelated spell starts invalidate the input candidate", function()
+    for _, case in ipairs({
+        { event = "UNIT_SPELLCAST_INTERRUPTED", spellId = 13262 },
+        { event = "UNIT_SPELLCAST_FAILED", spellId = 13262 },
+        { event = "UNIT_SPELLCAST_FAILED_QUIET", spellId = 13262 },
+        { event = "UNIT_SPELLCAST_START", spellId = 7418 },
+    }) do
+        local f, s = setup("modern")
+        s.slots = { { id = 10940, qty = 1 } }
+        s.hooks.use(0, 1)
+        s:event("UNIT_SPELLCAST_START", "player", "disenchant-start", 13262)
+        s:event(case.event, "player", "disenchant-start", case.spellId)
+        s:event("ITEM_LOCK_CHANGED", 0, 1)
+        equal(f.PendingDisenchant, nil)
+        s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "disenchant-start", 13262)
+        s:event("LOOT_READY")
+
+        equal(f.DB.lastObservation, nil)
+        equal(f:GetDatabaseStats().unresolvedLootWindows, 1)
+    end
+end)
+
+test("conflicting target callbacks during a cast invalidate that cast", function()
+    local f, s = setup("modern")
+    s.hooks.use(0, 1)
+    s:event("UNIT_SPELLCAST_START", "player", "cast-conflict", 13262)
+    s.containerItemId = 9002
+    s.hooks.use(0, 2)
+    s.now = s.now + 3.1
+    s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "cast-conflict", 13262)
+    s.slots = { { id = 10940, qty = 1 } }
+    s:event("LOOT_READY")
+
+    equal(f.DB.lastObservation, nil)
+    equal(f:GetDatabaseStats().unresolvedLootWindows, 1)
+    contains(table.concat(s.messages, "\n"), "cast-rejected=ambiguous-input")
+end)
+
+test("late item-lock callback cannot replace a confirmed input", function()
+    local f, s = setup("modern")
+    s.slots = { { id = 10940, qty = 2 } }
+    s.hooks.use(0, 1)
+    s:event("UNIT_SPELLCAST_START", "player", "confirmed-cast", 13262)
+    s.now = s.now + 3.1
+    s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "confirmed-cast", 13262)
+    s.containerItemId = 9002
+    s:event("ITEM_LOCK_CHANGED", 0, 2)
+    s:event("LOOT_READY")
+
+    equal(f.DB.sources["item:9001"].buckets.disenchant.observations, 1)
+    equal(f.DB.sources["item:9002"], nil)
+    assert(not table.concat(s.messages, "\n"):find(
+        "target-callback-rejected=confirmed-operation-pending-loot", 1, true
+    ), "ordinary post-confirmation bag callbacks should not produce Disenchant debug")
+end)
+
+test("consumed item-lock callback cannot be reused as a later Disenchant candidate", function()
+    local f, s = setup("modern")
+    s.slots = { { id = 10940, qty = 1 } }
+    s.hooks.use(0, 1)
+    s:event("UNIT_SPELLCAST_START", "player", "first-cast", 13262)
+    s.now = s.now + 3.1
+    s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "first-cast", 13262)
+    s:event("LOOT_READY")
+    equal(f.DB.sources["item:9001"].buckets.disenchant.observations, 1)
+
+    s.now = s.now + 0.1
+    s:event("LOOT_CLOSED")
+    s:event("ITEM_LOCK_CHANGED", 0, 1)
+    equal(f.PendingDisenchant, nil)
+    s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "late-success", 13262)
+    equal(f.ActiveDisenchant, nil)
+    s.slots = { { id = 10940, qty = 1 } }
+    s:event("LOOT_READY")
+
+    equal(f.DB.sources["item:9001"].buckets.disenchant.observations, 1)
+    equal(f:GetDatabaseStats().unresolvedLootWindows, 1)
+    assert(not table.concat(s.messages, "\n"):find("late-item-lock-after-consumed-operation", 1, true))
+end)
+
+test("two consecutive same-type Disenchants are separate input operations", function()
+    local f, s = setup("modern")
+    s.slots = { { id = 10940, qty = 1 } }
+    s.hooks.use(0, 1)
+    s:event("UNIT_SPELLCAST_START", "player", "first-same-type", 13262)
+    s.now = s.now + 3.1
+    s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "first-same-type", 13262)
+    s:event("LOOT_READY")
+    s:event("LOOT_CLOSED")
+    local firstOperationId = f.LastConsumedDisenchant.operationId
+
+    s.now = s.now + 0.1
+    s.hooks.use(0, 1)
+    s:event("UNIT_SPELLCAST_START", "player", "second-same-type", 13262)
+    s.now = s.now + 3.1
+    s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "second-same-type", 13262)
+    s:event("LOOT_READY")
+
+    local bucket = f.DB.sources["item:9001"].buckets.disenchant
+    equal(bucket.observations, 2)
+    equal(bucket.items["10940"].quantity, 2)
+    equal(f.PendingDisenchant, nil)
+    assert(f.LastConsumedDisenchant.operationId ~= firstOperationId,
+        "same-type operations must retain distinct transient identities")
+end)
+
+test("late item-lock after a rejected operation cannot seed a later cast", function()
+    local f, s = setup("modern")
+    s:event("CURSOR_CHANGED")
+    s.hooks.use(0, 1)
+    s:event("UNIT_SPELLCAST_START", "player", "rejected-cast", 13262)
+    s:event("UNIT_SPELLCAST_FAILED", "player", "rejected-cast", 13262)
+    equal(f.PendingDisenchant, nil)
+
+    s:event("ITEM_LOCK_CHANGED", 0, 1)
+    equal(f.PendingDisenchant, nil)
+    s:event("UNIT_SPELLCAST_START", "player", "unrelated-later-cast", 13262)
+    s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "unrelated-later-cast", 13262)
+    s.slots = { { id = 10940, qty = 1 } }
+    s:event("LOOT_READY")
+
+    equal(f.DB.sources["item:9001"], nil)
+    equal(f:GetDatabaseStats().unresolvedLootWindows, 1)
+    assert(not table.concat(s.messages, "\n"):find("late-item-lock-after-rejected-operation", 1, true))
+end)
+
+test("unrelated item-lock with no target operation cannot pair with Disenchant", function()
+    local f, s = setup("modern")
+    s.cursorType = nil
+    s.cursorSpellId = nil
+    s:event("ITEM_LOCK_CHANGED", 0, 1)
+    equal(f.PendingDisenchant, nil)
+
+    s:event("UNIT_SPELLCAST_START", "player", "unrelated-item-lock-followup", 13262)
+    s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "unrelated-item-lock-followup", 13262)
+    s.slots = { { id = 10940, qty = 1 } }
+    s:event("LOOT_READY")
+    equal(f.DB.sources["item:9001"], nil)
+    equal(f:GetDatabaseStats().unresolvedLootWindows, 1)
+    assert(not table.concat(s.messages, "\n"):find("item-lock-without-active-target-operation", 1, true))
+end)
+
+test("pending candidates expire on update without waiting for another event", function()
+    local f, s = setup("modern")
+    s.hooks.use(0, 1)
+    equal(f.PendingDisenchant.itemId, 9001)
+    s:update(6.1)
+    equal(f.PendingDisenchant, nil)
+    s:event("ITEM_LOCK_CHANGED", 0, 1)
+    equal(f.PendingDisenchant, nil)
+    s:event("UNIT_SPELLCAST_START", "player", "expired-operation", 13262)
+    s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "expired-operation", 13262)
+    s.slots = { { id = 10940, qty = 1 } }
+    s:event("LOOT_READY")
+    equal(f.DB.sources["item:9001"], nil)
+    equal(f:GetDatabaseStats().unresolvedLootWindows, 1)
+    contains(table.concat(s.messages, "\n"), "spell-13262-cast-started; candidate=missing")
+end)
+
+test("loot close invalidates an unconfirmed candidate", function()
+    local f, s = setup("modern")
+    s.hooks.use(0, 1)
+    s:event("LOOT_CLOSED")
+    equal(f.PendingDisenchant, nil)
+    s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "success-after-closed-operation", 13262)
+    equal(f.ActiveDisenchant, nil)
+    local messages = table.concat(s.messages, "\n")
+    assert(not messages:find("target-candidate-cleared-by-loot-close", 1, true))
+    contains(messages, "spell-13262-confirmed-without-target-candidate")
+end)
+
+test("Forever C_Item API resolves a cached input name with no global GetItemInfo", function()
+    local f, s = setup("modern")
+    GetItemInfo = nil
+    s.containerItemId = 6269
+    s.itemInfoName = "Pioneer Trousers"
+    s.slots = { { id = 10940, qty = 3 } }
+    s.hooks.use(0, 1)
+    s:event("UNIT_SPELLCAST_START", "player", "named-input", 13262)
+    s.now = s.now + 3.1
+    s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "named-input", 13262)
+    s:event("LOOT_READY")
+    equal(f.DB.sources["item:6269"].name, "Pioneer Trousers")
+    equal(f.DB.lastObservation.sourceName, "Pioneer Trousers")
+    equal(f.DB.sources["item:6269"].buckets.disenchant.observations, 1)
+    equal(f.DB.sources["item:6269"].buckets.disenchant.items["10940"].quantity, 3)
+    equal(f.DB.sources["item:9001"], nil)
+end)
+
+test("Forever C_Item API resolves Woolen Cape input item 2584 without the global API", function()
+    local f, s = setup("modern")
+    GetItemInfo = nil
+    s.containerItemId = 2584
+    s.itemInfoName = "Woolen Cape"
+    s.slots = { { id = 10940, qty = 1 } }
+    s.hooks.use(0, 1)
+    s:event("UNIT_SPELLCAST_START", "player", "woolen-cape", 13262)
+    s.now = s.now + 3
+    s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "woolen-cape", 13262)
+    s:event("LOOT_READY")
+    equal(f.DB.sources["item:2584"].name, "Woolen Cape")
+    equal(f.DB.lastObservation.sourceName, "Woolen Cape")
+end)
+
+test("GetItemNameByID is used when C_Item.GetItemInfo has no cached name", function()
+    local f, s = setup("modern")
+    GetItemInfo = nil
+    s.containerItemId = 6269
+    s.itemInfoName = "Pioneer Trousers"
+    C_Item.GetItemInfo = function() return nil end
+    s.slots = { { id = 10940, qty = 1 } }
+    s.hooks.use(0, 1)
+    equal(f.PendingDisenchant.name, "Pioneer Trousers")
+    equal(s.itemInfoRequests[6269], nil)
+
+    s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "name-by-id", 13262)
+    s:event("LOOT_READY")
+    equal(f.DB.lastObservation.sourceName, "Pioneer Trousers")
+end)
+
+test("uncached item requests data and exact GET_ITEM_INFO_RECEIVED ID resolves active candidate", function()
+    local f, s = setup("modern")
+    GetItemInfo = nil
+    s.containerItemId = 6269
+    s.itemInfoAvailable = false
+    s.slots = { { id = 10940, qty = 1 } }
+    s.hooks.use(0, 1)
+    equal(f.PendingDisenchant.name, nil)
+    equal(s.itemInfoRequests[6269], 1)
+
+    s.itemInfoAvailable = true
+    s.itemInfoName = "Pioneer Trousers"
+    s:event("GET_ITEM_INFO_RECEIVED", 2584, true)
+    equal(f.PendingDisenchant.name, nil)
+    s:event("UNIT_SPELLCAST_START", "player", "delayed-name-input", 13262)
+    s.now = s.now + 3.1
+    s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "delayed-name-input", 13262)
+    equal(f.ActiveDisenchant.name, nil)
+    s:event("GET_ITEM_INFO_RECEIVED", 6269, true)
+    equal(f.ActiveDisenchant.name, "Pioneer Trousers")
+
+    s:event("LOOT_READY")
+    equal(f.DB.sources["item:6269"].name, "Pioneer Trousers")
+    equal(f.DB.lastObservation.sourceName, "Pioneer Trousers")
+end)
+
+test("ITEM_DATA_LOAD_RESULT also refreshes only its exact active input ID", function()
+    local f, s = setup("modern")
+    GetItemInfo = nil
+    s.containerItemId = 6269
+    s.itemInfoAvailable = false
+    s.slots = { { id = 10940, qty = 1 } }
+    s.hooks.use(0, 1)
+    s:event("UNIT_SPELLCAST_START", "player", "load-result-name", 13262)
+    s.now = s.now + 3.1
+    s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "load-result-name", 13262)
+    s.itemInfoAvailable = true
+    s.itemInfoName = "Pioneer Trousers"
+    s:event("ITEM_DATA_LOAD_RESULT", 6269, true)
+    equal(f.ActiveDisenchant.name, "Pioneer Trousers")
+    s:event("LOOT_READY")
+    equal(f.DB.lastObservation.sourceName, "Pioneer Trousers")
+end)
+
+test("name fallback remains safe when the Forever item cache never resolves", function()
+    local f, s = setup("modern")
+    GetItemInfo = nil
+    C_Item.GetItemInfo = function() return nil end
+    C_Item.GetItemNameByID = function() return nil end
+    s.containerItemId = 6269
+    s.itemInfoAvailable = false
+    s.slots = { { id = 10940, qty = 2 } }
+    s.hooks.use(0, 1)
+    s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "name-unavailable", 13262)
+    s:event("LOOT_READY")
+    equal(f.DB.sources["item:6269"].name, "Item 6269")
+    equal(f.DB.lastObservation.sourceName, "Item 6269")
+    equal(f.DB.sources["item:6269"].buckets.disenchant.observations, 1)
+    equal(f.DB.sources["item:6269"].buckets.disenchant.items["10940"].quantity, 2)
+end)
+
+test("item cache link mismatch is rejected without changing captured item ID", function()
+    local f, s = setup("modern")
+    GetItemInfo = nil
+    C_Item.GetItemInfo = function() return "Wrong Item", "item:2584" end
+    C_Item.GetItemNameByID = function() return nil end
+    s.containerItemId = 6269
+    s.itemInfoName = "Pioneer Trousers"
+    s.slots = { { id = 10940, qty = 1 } }
+    s.hooks.use(0, 1)
+    equal(f.PendingDisenchant.itemId, 6269)
+    equal(f.PendingDisenchant.name, nil)
+end)
+
+test("read-time names resolve last observation and tooltip without mutating saved statistics", function()
+    local f, s = setup("modern")
+    GetItemInfo = nil
+    C_Item.GetItemInfo = function() return nil end
+    C_Item.GetItemNameByID = function(itemId)
+        return tonumber(itemId) == 6269 and "Pioneer Trousers" or nil
+    end
+    local source = {
+        sourceType = "item",
+        sourceId = 6269,
+        sourceLevel = 0,
+        name = "Item 6269",
+        buckets = {
+            disenchant = {
+                observations = 2,
+                items = {
+                    ["10940"] = {
+                        itemId = 10940,
+                        name = "Strange Dust",
+                        drops = 2,
+                        quantity = 6,
+                        questDrops = 0,
+                        questIds = {},
+                    },
+                },
+            },
+        },
+    }
+    f.DB.sources["item:6269"] = source
+    f.DB.lastObservation = {
+        kind = "disenchant",
+        sourceType = "item",
+        sourceId = 6269,
+        sourceName = "Item 6269",
+        itemKinds = 1,
+        totalQuantity = 6,
+    }
+    f:InvalidateItemSourceIndex()
+    local revision = f.DB.snapshotRevision
+    local observations = source.buckets.disenchant.observations
+    local drops = source.buckets.disenchant.items["10940"].drops
+    local quantity = source.buckets.disenchant.items["10940"].quantity
+    local materialSources = f:GetDatabaseStats().byKind.disenchant
+
+    f:PrintLastObservation()
+    contains(table.concat(s.messages, "\n"), "last: disenchant item 6269 Pioneer Trousers")
+
+    local tooltipLines = {}
+    local tooltip = {
+        AddLine = function(_, line) tooltipLines[#tooltipLines + 1] = line end,
+        AddDoubleLine = function(_, left, right)
+            tooltipLines[#tooltipLines + 1] = left .. " " .. right
+        end,
+    }
+    s.tooltipCallbacks.item(tooltip, { id = 10940 })
+    contains(table.concat(tooltipLines, "\n"), "Pioneer Trousers [Disenchant]")
+
+    equal(source.name, "Item 6269")
+    equal(f.DB.lastObservation.sourceName, "Item 6269")
+    equal(f.DB.snapshotRevision, revision)
+    equal(source.buckets.disenchant.observations, observations)
+    equal(source.buckets.disenchant.items["10940"].drops, drops)
+    equal(source.buckets.disenchant.items["10940"].quantity, quantity)
+    equal(f:GetDatabaseStats().byKind.disenchant, materialSources)
+end)
+
+test("target candidate without successful cast confirmation never records Disenchant", function()
+    local f, s = setup("modern")
+    s.hooks.use(0, 1)
+    s.slots = { { id = 10940, qty = 2 } }
+    s:event("LOOT_READY")
+    equal(f.DB.lastObservation, nil)
+    equal(f:GetDatabaseStats().unresolvedLootWindows, 1)
+    equal(f.PendingDisenchant.itemId, 9001)
+    s:event("UNIT_SPELLCAST_FAILED", "player", "no-success", 13262)
+    equal(f.PendingDisenchant, nil)
+    s:event("LOOT_CLOSED")
+    s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "no-success", 13262)
+    equal(f.ActiveDisenchant, nil)
+    equal(f.DB.sources["item:9001"], nil)
+end)
+
+test("STOP alone does not fabricate success and successful STOP ordering is tolerated", function()
+    local f, s = setup("modern")
+    s.slots = { { id = 10940, qty = 1 } }
+    s.hooks.use(0, 1)
+    s:event("UNIT_SPELLCAST_START", "player", "stop-first", 13262)
+    s.now = s.now + 3
+    s:event("UNIT_SPELLCAST_STOP", "player", "stop-first", 13262)
+    s:event("LOOT_READY")
+    equal(f.DB.lastObservation, nil)
+    equal(f:GetDatabaseStats().unresolvedLootWindows, 1)
+
+    f, s = setup("modern")
+    s.slots = { { id = 10940, qty = 1 } }
+    s.hooks.use(0, 1)
+    s:event("UNIT_SPELLCAST_START", "player", "stop-then-success", 13262)
+    s.now = s.now + 3
+    s:event("UNIT_SPELLCAST_STOP", "player", "stop-then-success", 13262)
+    s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "stop-then-success", 13262)
+    s:event("LOOT_READY")
+    equal(f.DB.sources["item:9001"].buckets.disenchant.observations, 1)
+    contains(table.concat(s.messages, "\n"), "cast-stop-observed")
+
+    f, s = setup("modern")
+    s.hooks.use(0, 1)
+    s:event("UNIT_SPELLCAST_START", "player", "stopped-cast", 13262)
+    s.now = s.now + 3
+    s:event("UNIT_SPELLCAST_STOP", "player", "stopped-cast", 13262)
+    s.now = s.now + 0.1
+    s.containerItemId = 9002
+    s.hooks.use(0, 2)
+    equal(f.CastingDisenchant, nil)
+    equal(f.PendingDisenchant, nil)
+    s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "stopped-cast", 13262)
+    equal(f.ActiveDisenchant, nil)
+end)
+
+test("duplicate callbacks and duplicate loot events record one output observation", function()
+    local f, s = setup("modern")
+    s.slots = { { id = 10940, qty = 3 } }
+    s.hooks.use(0, 1)
+    s.hooks.use(0, 1)
+    s:event("UNIT_SPELLCAST_START", "player", "one-operation", 13262)
+    s.now = s.now + 3.1
+    s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "one-operation", 13262)
+    s:event("LOOT_READY")
+    s:event("LOOT_READY")
+
+    equal(f.DB.sources["item:9001"].buckets.disenchant.observations, 1)
+    equal(f.DB.sources["item:9001"].buckets.disenchant.items["10940"].quantity, 3)
+end)
+
+test("target callback before cursor classification keeps its recent unique candidate", function()
+    local f, s = setup("modern")
+    s.slots = { { id = 10940, qty = 1 } }
+    assert(s.hooks.spellTarget, "SpellTargetItem hook absent")
+
+    s.hooks.spellTarget("item:9001")
+    s:event("CURSOR_CHANGED")
+    s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "cast", 13262)
+    s:event("LOOT_READY")
+
+    equal(f.DB.sources["item:9001"].buckets.disenchant.observations, 1)
+    contains(table.concat(s.messages, "\n"), "cursor-classification-followed-target-callback")
+end)
+
+test("cursorless item target followed by an unrelated spell cannot become Disenchant", function()
+    local f, s = setup("modern")
+    assert(s.hooks.spellTarget, "SpellTargetItem hook absent")
+    s.hooks.spellTarget("item:9001")
+    s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "enchant", 7418)
+    s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "disenchant", 13262)
+    s.slots = { { id = 10940, qty = 1 } }
+    s:event("LOOT_READY")
+
+    equal(f.DB.lastObservation, nil)
+    equal(f:GetDatabaseStats().unresolvedLootWindows, 1)
+    assert(not table.concat(s.messages, "\n"):find(
+        "unrelated-player-spellcast-cleared-target-candidate", 1, true
+    ), "unrelated spell interactions must not emit Disenchant debug")
+end)
+
+test("candidate expires before unrelated late Disenchant confirmation", function()
+    local f, s = setup("modern")
+    assert(s.hooks.spellTarget, "SpellTargetItem hook absent")
+    s.hooks.spellTarget("item:9001")
+    s.now = s.now + 6.1
+    s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "late-disenchant", 13262)
+    s.slots = { { id = 10940, qty = 1 } }
+    s:event("LOOT_READY")
+
+    equal(f.DB.lastObservation, nil)
+    equal(f:GetDatabaseStats().unresolvedLootWindows, 1)
+    contains(table.concat(s.messages, "\n"), "candidate-rejected=expired-target-window")
+end)
+
+test("target callback is rejected when its recognized cursor window has expired", function()
+    local f, s = setup("modern")
+    s.slots = { { id = 10940, qty = 1 } }
+    s:event("CURSOR_CHANGED")
+    s.now = s.now + 10.1
+    s:event("ITEM_LOCK_CHANGED", 0, 1)
+    s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "late-target", 13262)
+    s:event("LOOT_READY")
+
+    equal(f.DB.lastObservation, nil)
+    equal(f:GetDatabaseStats().unresolvedLootWindows, 1)
+    local messages = table.concat(s.messages, "\n")
+    assert(not messages:find("target-callback-rejected=expired-target-window", 1, true))
+    contains(messages, "spell-13262-confirmed-without-target-candidate")
+end)
+
+test("disenchant diagnostics identify transitions without item or bag data", function()
+    local f, s = setup("modern")
+    s.slots = { { id = 10940, qty = 2 } }
+    s:event("CURSOR_CHANGED")
+    s.cursorType = nil
+    s.cursorSpellId = nil
+    s:event("CURSOR_CHANGED")
+    if s.hooks.spellTarget then s.hooks.spellTarget("item:9001") end
+    s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "cast", 13262)
+    s.slots = { { id = 10940, qty = 2 } }
+    s:event("LOOT_READY")
+
+    local messages = table.concat(s.messages, "\n")
+    contains(messages, "disenchant:")
+    assert(not messages:find("9001", 1, true), "diagnostic leaked item ID")
+    assert(not messages:find("10940", 1, true), "diagnostic leaked loot item ID")
+    assert(not messages:find("Test Input", 1, true), "diagnostic leaked item name")
+    assert(not messages:find("bag", 1, true), "diagnostic leaked bag details")
+end)
+
+test("unrelated cursor, NPC, vendor and ordinary inventory callbacks produce no Disenchant debug", function()
+    local f, s = setup("modern")
+    s.messages = {}
+    s.cursorType = nil
+    s.cursorSpellId = nil
+
+    -- Repeated empty cursor notifications also occur during ordinary UI use.
+    for _ = 1, 8 do s:event("CURSOR_CHANGED") end
+
+    -- Model ordinary vendor, flight-master, quest-NPC and inventory activity
+    -- using only the raw UI events consumed by this collector.
+    s.hooks.use(0, 1)
+    s:event("ITEM_LOCK_CHANGED", 0, 1)
+    for _ = 1, 4 do s:event("CURSOR_CHANGED") end
+
+    equal(f.PendingDisenchant ~= nil, true)
+    equal(table.concat(s.messages, "\n"):find("disenchant:", 1, true), nil)
+end)
+
+test("repeated verified cursor notifications emit one bounded Disenchant message", function()
+    local _, s = setup("modern")
+    s.messages = {}
+    for _ = 1, 8 do s:event("CURSOR_CHANGED") end
+    local output = table.concat(s.messages, "\n")
+    local _, count = output:gsub("cursor%-classification=spell%-id", "")
+    equal(count, 1)
+end)
+
+test("Debug OFF stays silent while raw and confirmed Disenchant events still collect", function()
+    local f, s = setup("modern")
+    s.messages = {}
+    f.DEBUG = false
+    s.slots = { { id = 10940, qty = 1 } }
+    s.hooks.use(0, 1)
+    s:event("UNIT_SPELLCAST_START", "player", "quiet-cast", 13262)
+    s.now = s.now + 3
+    s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "quiet-cast", 13262)
+    s:event("LOOT_READY")
+
+    equal(f.DB.sources["item:9001"].buckets.disenchant.observations, 1)
+    equal(table.concat(s.messages, "\n"):find("disenchant:", 1, true), nil)
+end)
+
+test("disenchant rejects ambiguous multiple input items for one target cursor", function()
+    local f, s = setup("modern")
+    s:event("CURSOR_CHANGED")
+    assert(s.hooks.spellTarget, "SpellTargetItem hook absent")
+    s.hooks.spellTarget("item:9001")
+    s.hooks.spellTarget("item:9002")
+    s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "cast", 13262)
+    s.slots = { { id = 10940, qty = 1 } }
+    s:event("LOOT_READY")
+
+    equal(f.DB.lastObservation, nil)
+    equal(f:GetDatabaseStats().unresolvedLootWindows, 1)
+    contains(table.concat(s.messages, "\n"), "target-callback-rejected=multiple-input-items")
+end)
+
+test("disenchant target callback outside cursor-clear grace stays unresolved", function()
+    local f, s = setup("modern")
+    s.slots = { { id = 10940, qty = 1 } }
+    s:event("CURSOR_CHANGED")
+    s.cursorType = nil
+    s.cursorSpellId = nil
+    s:event("CURSOR_CHANGED")
+    s.now = s.now + 0.8
+    s:event("CURSOR_CHANGED")
+    s.now = s.now + 0.3
+    s.hooks.spellTarget("item:9001")
+    s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "cast", 13262)
+    s:event("LOOT_READY")
+
+    equal(f.DB.lastObservation, nil)
+    equal(f:GetDatabaseStats().unresolvedLootWindows, 1)
+    local messages = table.concat(s.messages, "\n")
+    assert(not messages:find("target-callback-rejected=expired-clear-grace", 1, true))
+    contains(messages, "spell-13262-confirmed-without-target-candidate")
+end)
+
+test("loot ready before disenchant cast confirmation is not retroactively attributed", function()
+    local f, s = setup("modern")
+    s.slots = { { id = 10940, qty = 1 } }
+    s:event("CURSOR_CHANGED")
+    s.hooks.spellTarget("item:9001")
+
+    s:event("LOOT_READY")
+    equal(f.DB.lastObservation, nil)
+    equal(f:GetDatabaseStats().unresolvedLootWindows, 1)
+    contains(table.concat(s.messages, "\n"), "loot-before-cast-confirmation")
+
+    s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "cast", 13262)
+    s:event("LOOT_READY")
+    equal(f.DB.lastObservation, nil)
+    equal(f:GetDatabaseStats().unresolvedLootWindows, 1)
 end)
 
 test("disenchant stale item-target candidate cannot leak into later disenchant", function()
@@ -1177,14 +2069,18 @@ test("disenchant stale item-target candidate cannot leak into later disenchant",
     s:event("ITEM_LOCK_CHANGED", 0, 1)
     equal(f.PendingDisenchant.itemId, 9001)
 
-    -- Cursor end must invalidate that candidate before a later Disenchant.
+    -- The cursor end can precede the post-hook; a new cursor operation must
+    -- invalidate the old candidate before a later Disenchant.
+    s.cursorType = nil
     s.spellCanTargetItem = false
     s:event("CURSOR_CHANGED")
-    equal(f.PendingDisenchant, nil)
-    equal(f.DisenchantCursorActiveAt, nil)
+    equal(f.PendingDisenchant.itemId, 9001)
+    equal(f.DisenchantCursorActiveAt, 100)
 
     s.cursorSpellId = 13262
+    s.cursorType = "spell"
     s:event("CURSOR_CHANGED")
+    equal(f.PendingDisenchant, nil)
     s:event("UNIT_SPELLCAST_SUCCEEDED", "player", "disenchant-cast", 13262)
     equal(f:GetActiveDisenchant(), nil)
 
@@ -1210,7 +2106,7 @@ test("disenchant stale item-target candidate cannot leak into later disenchant",
 
     contains(
         table.concat(s.messages, "\n"),
-        "disenchant item-target candidate cleared"
+        "disenchant-cursor-confirmed-by-spell-id"
     )
 end)
 
@@ -1253,6 +2149,10 @@ test("failed/interrupted disenchant clears attribution", function()
         local f, s = setup()
         s:startDisenchant()
         s:event(event, "player", "cast", 13262)
+        local expected = event == "UNIT_SPELLCAST_INTERRUPTED"
+            and "disenchant-cast-interrupted"
+            or "disenchant-cast-failed"
+        contains(table.concat(s.messages, "\n"), expected)
         equal(f.PendingDisenchant, nil)
         equal(f:GetActiveDisenchant(), nil)
         equal(f.DisenchantCursorActiveAt, nil)
@@ -1269,6 +2169,7 @@ test("missing/expired disenchant targets never arm", function()
     local f, s = setup()
     f:ArmDisenchant()
     equal(f:GetActiveDisenchant(), nil)
+    contains(table.concat(s.messages, "\n"), "spell-13262-confirmed-without-target-candidate")
     s:startDisenchant()
     s.now = 113
     f:ArmDisenchant()

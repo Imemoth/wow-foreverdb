@@ -522,6 +522,10 @@ function FDB:CaptureLootWindow(readyAt, openedAt)
         self.GetActiveDisenchant
         and self:GetActiveDisenchant()
 
+    if not disenchant and self.PendingDisenchant then
+        self:Debug("disenchant:", "loot-before-cast-confirmation")
+    end
+
     if disenchant then
         sourceType = "item"
         sourceId = disenchant.itemId
@@ -669,19 +673,23 @@ function FDB:CaptureLootWindow(readyAt, openedAt)
         end
     end
 
-    self:Debug(
-        "captured",
-        kind,
-        sourceType,
-        sourceId,
-        sourceName or "",
-        "items",
-        itemKinds,
-        "quest",
-        questKinds,
-        "level",
-        observedLevel or "?"
-    )
+    if kind == "disenchant" then
+        self:Debug("disenchant:", "loot-observation-recorded")
+    else
+        self:Debug(
+            "captured",
+            kind,
+            sourceType,
+            sourceId,
+            sourceName or "",
+            "items",
+            itemKinds,
+            "quest",
+            questKinds,
+            "level",
+            observedLevel or "?"
+        )
+    end
 
     markGatheringSourceCaptured(sourceGuid, kind)
     self:ConsumePendingGatheringKind(kind)
