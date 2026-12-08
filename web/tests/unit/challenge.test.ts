@@ -418,6 +418,50 @@ describe("review hardening", () => {
     const re = new RegExp(`^${(config.matcher[0] as { source: string }).source}$`);
     for (const p of ["/api/v1/challenge", "/api/v1/search"]) expect(re.test(p)).toBe(true);
     expect(re.test("/_next/static/x.js")).toBe(false);
+    for (const p of [
+      "/hero/violet-moon.webp",
+      "/logo-full.webp",
+      "/database/database-arcane-archive-hero.webp",
+      "/database/database-arcane-archive-hero-mobile.webp",
+      "/zones/hero/1431-duskwood-1280.webp",
+      "/zones/zones-arcane-cartography-hero.webp",
+      "/zones/zones-arcane-cartography-hero-mobile.webp",
+      "/news/news-observatory-hero.webp",
+      "/blog/blog-writers-study-hero-mobile.webp",
+      "/library/arcane-library-hero.webp",
+      "/download/download-arcane-chamber-hero.webp",
+    ]) expect(re.test(p), `${p} should bypass proxy processing`).toBe(false);
+    for (const p of ["/database", "/item/123", "/api/v1/search", "/hero/not-an-asset.html"]) {
+      expect(re.test(p), `${p} must remain behind the proxy`).toBe(true);
+    }
+  });
+
+  it("static proxy exclusions keep preview and baseline security headers", async () => {
+    const config = (await import("../../next.config")).default;
+    const previous = {
+      deployment: process.env.FOREVERDB_DEPLOYMENT,
+      vercel: process.env.VERCEL,
+      siteUrl: process.env.SITE_URL,
+    };
+    try {
+      process.env.FOREVERDB_DEPLOYMENT = "preview";
+      process.env.VERCEL = "1";
+      process.env.SITE_URL = "https://azerdex.com";
+      const routes = await config.headers?.();
+      const headers = new Map(routes?.[0]?.headers.map(({ key, value }) => [key, value]));
+      expect(headers.get("X-ForeverDB-Deployment")).toBe("preview");
+      expect(headers.get("X-Robots-Tag")).toBe("noindex, nofollow");
+      expect(headers.get("Content-Security-Policy")).toBe("default-src 'none'; frame-ancestors 'none'");
+      expect(headers.get("Cross-Origin-Resource-Policy")).toBe("same-origin");
+      expect(headers.get("Strict-Transport-Security")).toBe("max-age=63072000; includeSubDomains");
+    } finally {
+      if (previous.deployment === undefined) delete process.env.FOREVERDB_DEPLOYMENT;
+      else process.env.FOREVERDB_DEPLOYMENT = previous.deployment;
+      if (previous.vercel === undefined) delete process.env.VERCEL;
+      else process.env.VERCEL = previous.vercel;
+      if (previous.siteUrl === undefined) delete process.env.SITE_URL;
+      else process.env.SITE_URL = previous.siteUrl;
+    }
   });
 
   it("IPv6 clients are keyed by canonical /64, so address rotation inside a prefix does not mint new buckets", () => {

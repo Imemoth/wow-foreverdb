@@ -103,14 +103,17 @@ export async function proxy(request: NextRequest) {
   // itself (as Vercel's own edge routing sets it for the domain actually requested) is the only
   // reliable signal here, exactly like requestHostname() in lib/seo.ts uses for every other surface.
   const requestHost = (request.headers.get("host") ?? "").split(":")[0]!.toLowerCase();
-  const publicBetaHomepage = await isIndexablePublicBetaHomepage(env, requestHost, pathname);
+  const publicBetaHomepage = pathname === "/" && kind === "preview"
+    ? await isIndexablePublicBetaHomepage(env, requestHost, pathname)
+    : false;
   // The __Host- prefix (and Secure) follows the real origin: never a Secure-less cookie on an https site.
   const sidCookie = https ? "__Host-fdb_sid" : "fdb_sid";
 
-  const ipHash = hashIp(clientIp(request.headers, env.TRUSTED_IP_HEADER), env.RATE_LIMIT_SALT);
-  const sessionId = validSessionId(request.cookies.get(sidCookie)?.value);
-
   const ruleName = classifyRequest(pathname, request.method);
+  // Only limited request classes need a hashed client identity. Public HTML and
+  // unmetered APIs still receive the same headers/cookie behavior without HMAC work.
+  const ipHash = ruleName ? hashIp(clientIp(request.headers, env.TRUSTED_IP_HEADER), env.RATE_LIMIT_SALT) : "";
+  const sessionId = validSessionId(request.cookies.get(sidCookie)?.value);
   if (ruleName && isStrictRule(ruleName)) {
     // Endpoints with costly side effects (outbound calls to Cloudflare Siteverify or to Supabase Auth). Nothing below
     // may reach the route handler without first passing the origin pre-check and the strict per-IP + global budget.
@@ -214,7 +217,9 @@ export async function proxy(request: NextRequest) {
 export const config = {
   matcher: [
     {
-      source: "/((?!_next/static|_next/image|fonts/|favicon.ico|icon.svg|robots.txt|sitemap.xml|og/).*)",
+      // Only repository-backed, immutable public images are excluded. API/HTML
+      // routes and all unlisted assets remain behind the full proxy policy.
+      source: "/((?!_next/static|_next/image|fonts/|favicon.ico|icon.svg|robots.txt|sitemap.xml|og/|hero/[^/]+\\.webp$|zones/hero/[^/]+\\.webp$|logo-full\\.webp$|(?:zones/zones-arcane-cartography|blog/blog-writers-study|database/database-arcane-archive|news/news-observatory|library/arcane-library|download/download-arcane-chamber)-hero(?:-mobile)?\\.webp$).*)",
     },
   ],
 };
