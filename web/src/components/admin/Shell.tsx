@@ -5,8 +5,7 @@ import { useState, type ReactNode } from "react";
 import { LogoMark } from "@/components/Logo";
 import { AdminLogout } from "@/app/admin/AdminLogout";
 import { CapBadge, type Capability } from "./primitives";
-
-export const ADMIN_BASE = "/admin";
+import { ADMIN_BASE } from "./routes";
 const NAV: { href: string; label: string; cap: Capability; hint: string }[] = [
   { href: "", label: "Dashboard", cap: "implemented", hint: "Overview" },
   { href: "/articles", label: "Articles / News", cap: "implemented", hint: "Real CMS" },

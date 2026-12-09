@@ -6,7 +6,7 @@ import type { ArticleDetail } from "@/lib/admin/cms/schemas";
 import { BODY_MAX_CHARS } from "@/lib/admin/cms/schemas";
 import { cmsPost, describeError, type ApiError } from "./cms-client";
 import { Markdown } from "./Markdown";
-import { ADMIN_BASE } from "./Shell";
+import { ADMIN_BASE } from "./routes";
 import { BTN_GHOST, BTN_PRIMARY, Field, FIELD, Notice, PageHeader, Panel, Segmented } from "./primitives";
 
 interface Form { slug: string; title: string; summary: string; body: string; byline: string; category: string; tags: string; links: string; seo: string; classification: "normal" | "highlighted"; featured: boolean }
