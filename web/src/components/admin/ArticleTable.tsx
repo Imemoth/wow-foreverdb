@@ -5,7 +5,7 @@ import { useState } from "react";
 import type { ListItem } from "@/lib/admin/cms/schemas";
 import { Badge, BTN_GHOST, BTN_PRIMARY, EmptyState, FIELD, TableWrap } from "./primitives";
 import { fmtTs, shortId, statusOf, type StatusInfo } from "./status";
-import { ADMIN_BASE } from "./Shell";
+import { ADMIN_BASE } from "./routes";
 
 export const STATUS_FILTERS: { id: string; label: string }[] = [
   { id: "all", label: "All statuses" }, { id: "draft", label: "Draft" }, { id: "in_review", label: "In review" }, { id: "approved", label: "Approved" },

@@ -1,7 +1,8 @@
 import Link from "next/link";
 import { Failure } from "@/components/admin/Failure";
-import { ADMIN_BASE } from "@/components/admin/Shell";
-import { Badge, BTN_PRIMARY, EmptyState, Notice, PageHeader, Panel, TableWrap } from "@/components/admin/primitives";
+import { ADMIN_BASE } from "@/components/admin/routes";
+import { Badge, EmptyState, Notice, PageHeader, Panel, TableWrap } from "@/components/admin/primitives";
+import { BTN_PRIMARY } from "@/components/admin/styles";
 import { fmtTs, statusOf } from "@/components/admin/status";
 import { adminCtxForPage, loadArticles, loadAudit, loadContext } from "@/lib/admin/cms/service";
 

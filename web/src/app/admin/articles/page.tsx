@@ -2,8 +2,9 @@ import Link from "next/link";
 import { Suspense } from "react";
 import { ArticleTable } from "@/components/admin/ArticleTable";
 import { Failure } from "@/components/admin/Failure";
-import { ADMIN_BASE } from "@/components/admin/Shell";
-import { BTN_PRIMARY, Notice, PageHeader } from "@/components/admin/primitives";
+import { ADMIN_BASE } from "@/components/admin/routes";
+import { Notice, PageHeader } from "@/components/admin/primitives";
+import { BTN_PRIMARY } from "@/components/admin/styles";
 import { adminCtxForPage, loadArticles, loadContext } from "@/lib/admin/cms/service";
 
 export const dynamic = "force-dynamic";

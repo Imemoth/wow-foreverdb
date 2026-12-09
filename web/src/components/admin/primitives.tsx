@@ -1,5 +1,7 @@
 "use client";
 import { useEffect, useId, useRef, type KeyboardEvent, type ReactNode } from "react";
+import { BTN_DANGER, BTN_GHOST, BTN_PRIMARY } from "./styles";
+export { FIELD, BTN_PRIMARY, BTN_GHOST, BTN_DANGER, BTN_SM } from "./styles";
 export type Tone = "success" | "warning" | "error" | "info" | "neutral";
 
 const TONE: Record<Tone, string> = {
@@ -137,11 +139,6 @@ export function Field({ label, hint, error, children, id }: { label: string; hin
   );
 }
 
-export const FIELD = "field w-full";
-export const BTN_PRIMARY = "btn-primary disabled:cursor-not-allowed";
-export const BTN_GHOST = "btn-ghost disabled:cursor-not-allowed disabled:opacity-50";
-export const BTN_DANGER = "btn-ghost !border-danger/60 !text-danger hover:!bg-danger/10 disabled:cursor-not-allowed disabled:opacity-50";
-export const BTN_SM = "!min-h-8 !px-3 !py-1 text-sm";
 
 export function Tabs<T extends string>({ tabs, value, onChange, label, children }: { tabs: { id: T; label: string; count?: number }[]; value: T; onChange: (v: T) => void; label: string; children?: ReactNode }) {
   const idBase = useId();

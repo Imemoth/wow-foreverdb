@@ -1,6 +1,6 @@
 import Link from "next/link";
 import { Failure } from "@/components/admin/Failure";
-import { ADMIN_BASE } from "@/components/admin/Shell";
+import { ADMIN_BASE } from "@/components/admin/routes";
 import { Badge, EmptyState, Notice, PageHeader, Panel, TableWrap } from "@/components/admin/primitives";
 import { deliveryLabel, deliveryTone, fmtTs, statusOf } from "@/components/admin/status";
 import { adminCtxForPage, loadArticles } from "@/lib/admin/cms/service";

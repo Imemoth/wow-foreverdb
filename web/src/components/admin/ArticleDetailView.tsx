@@ -6,7 +6,7 @@ import type { ArticleDetail, RevisionRead, SnapshotOutput } from "@/lib/admin/cm
 import { diffLines, diffSnapshots } from "@/lib/admin/cms/diff";
 import { cmsPost, describeError, type ApiError } from "./cms-client";
 import { Markdown } from "./Markdown";
-import { ADMIN_BASE } from "./Shell";
+import { ADMIN_BASE } from "./routes";
 import { fmtTs, deliveryLabel, deliveryTone, shortId, statusOf } from "./status";
 import { Badge, BTN_DANGER, BTN_GHOST, BTN_PRIMARY, ConfirmDialog, EmptyState, Field, FIELD, Modal, Mono, Notice, PageHeader, Panel, TableWrap, Tabs } from "./primitives";
 
