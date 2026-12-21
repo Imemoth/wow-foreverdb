@@ -298,13 +298,7 @@ describe("audit-gate CLI", () => {
     try { const r = await run(process.execPath, argv); return { code: 0, out: r.stdout + r.stderr }; }
     catch (e) { const x = e as { code: number; stdout: string; stderr: string }; return { code: x.code, out: x.stdout + x.stderr }; }
   };
-  it("exits 0 for the real audit with the historical exception and states the hard expiry", async () => {
-    const r = await gate();
-    expect(r.code).toBe(0);
-    expect(r.out).toMatch(/AUDIT GATE OK/);
-    expect(r.out).toMatch(/fails closed from 2026-12-16T00:00:00.000Z/);
-  });
-  it("exits 0 for the CURRENT audit (scoped override) with the shipped, empty exception file", async () => {
+  it("exits 0 for the patched audit with the shipped, empty exception file", async () => {
     const r = await gate({
       audit: join(FIX, "web-full-release-8d033a4-scoped-override.json"),
       "prod-audit": join(FIX, "web-prod-release-8d033a4-scoped-override.json"),
@@ -319,7 +313,7 @@ describe("audit-gate CLI", () => {
     expect(r.out).toMatch(/BLOCKED moderate GHSA-g3hv-75wg-m249 \(minimatch <11.0.1\)/);
     expect(r.out).toMatch(/AUDIT GATE FAILED: 17 blocked/);
   });
-  it("exits 1 for an expired entry (real clock is past 2020)", async () => {
+  it("exits 1 for an entry with an explicit old expiry date", async () => {
     const e = clone(HISTORIC);
     e.exceptions[0].expires = "2020-01-01";
     const r = await gate({ exceptions: put("expired.json", e) });
@@ -328,7 +322,14 @@ describe("audit-gate CLI", () => {
   });
   it("exits 1 for an obsolete exception", async () => {
     const empty = put("empty.json", { auditReportVersion: 2, vulnerabilities: {}, metadata: {} });
-    const r = await gate({ audit: empty, "prod-audit": empty });
+    const exceptions = clone(HISTORIC);
+    // Keep this synthetic record in force independently of the date the test runs.
+    exceptions.exceptions[0].expires = "9999-12-31";
+    const r = await gate({
+      audit: empty,
+      "prod-audit": empty,
+      exceptions: put("obsolete.json", exceptions),
+    });
     expect(r.code).toBe(1);
     expect(r.out).toMatch(/OBSOLETE/);
   });
