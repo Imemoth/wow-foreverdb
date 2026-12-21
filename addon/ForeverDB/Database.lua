@@ -41,6 +41,13 @@ function FDB:SourceKey(sourceType, sourceId, sourceLevel)
     return tostring(sourceType) .. ":" .. tostring(sourceId)
 end
 
+function FDB:IsSecretValue(value)
+    -- Forever 1.60.1 exposes this native predicate. When unavailable on an
+    -- older client, retain the legacy behavior for ordinary Lua values.
+    if type(issecretvalue) ~= "function" then return false end
+    return issecretvalue(value) == true
+end
+
 local function newDatabase()
     return {
         schemaVersion = FDB.SCHEMA_VERSION,
@@ -64,6 +71,7 @@ local function newDatabase()
 end
 
 function FDB:ParseSourceGuid(guid)
+    if self:IsSecretValue(guid) then return nil end
     if type(guid) ~= "string" then return nil end
 
     local guidType, _, _, _, _, objectId = strsplit("-", guid)
@@ -84,11 +92,13 @@ function FDB:ParseSourceGuid(guid)
 end
 
 function FDB:GetSourceNameFromGuid(guid)
+    if self:IsSecretValue(guid) then return nil end
     if type(guid) ~= "string" then return nil end
 
-    if UnitNameFromGUID then
+    if type(UnitNameFromGUID) == "function" then
         local name = UnitNameFromGUID(guid)
-        if name and name ~= "" and name ~= UNKNOWNOBJECT then
+        if self:IsSecretValue(name) then return nil end
+        if type(name) == "string" and name ~= "" and name ~= UNKNOWNOBJECT then
             return name
         end
     end
