@@ -13,6 +13,14 @@ local SOURCE_LABELS = {
     unknown = "Unknown",
 }
 
+local function isSecretValue(value)
+    if type(FDB.IsSecretValue) == "function" then
+        return FDB:IsSecretValue(value)
+    end
+    if type(issecretvalue) ~= "function" then return false end
+    return issecretvalue(value) == true
+end
+
 local function sortedItems(bucket)
     local result = {}
     local observations = bucket and bucket.observations or 0
@@ -49,8 +57,18 @@ local function questLabel(item)
     for id in pairs(item.questIds or {}) do ids[#ids+1] = tostring(id) end
     table.sort(ids)
     local labels = {}
-    local guid = type(UnitGUID) == "function" and UnitGUID("player")
-    local journal = FDB.DB and FDB.DB.questJournal and FDB.DB.questJournal[guid]
+    local guid
+    if type(UnitGUID) == "function" then
+        local playerGuid = UnitGUID("player")
+        if not isSecretValue(playerGuid)
+            and type(playerGuid) == "string" then
+            guid = playerGuid
+        end
+    end
+    local journal = guid
+        and FDB.DB
+        and FDB.DB.questJournal
+        and FDB.DB.questJournal[guid]
     for i=1,math.min(#ids,3) do
         local id=ids[i]
         local record=journal and journal.entries and journal.entries[id]
@@ -321,20 +339,44 @@ local function enrichItemTooltip(tooltip, data)
 end
 
 local function enrichUnitTooltip(tooltip, data)
-    if not FDB.DB or not data or not data.guid then return end
+    if not FDB.DB or isSecretValue(data) or type(data) ~= "table" then
+        return
+    end
 
-    local sourceType, sourceId = FDB:ParseSourceGuid(data.guid)
+    local guid = data.guid
+    if isSecretValue(guid) or type(guid) ~= "string" or guid == "" then
+        return
+    end
+
+    local dataLevel = data.level
+    if isSecretValue(dataLevel) then return end
+
+    local sourceType, sourceId = FDB:ParseSourceGuid(guid)
     if sourceType ~= "creature" or not sourceId then return end
 
     local sourceLevel
-    if type(data.level) == "number" and data.level > 0 then
-        sourceLevel = data.level
-    elseif UnitGUID("mouseover") == data.guid and UnitLevel then
-        local level = UnitLevel("mouseover")
-        if level and level > 0 then sourceLevel = level end
-    elseif UnitGUID("target") == data.guid and UnitLevel then
-        local level = UnitLevel("target")
-        if level and level > 0 then sourceLevel = level end
+    if type(dataLevel) == "number" and dataLevel > 0 then
+        sourceLevel = dataLevel
+    elseif type(UnitGUID) == "function" and type(UnitLevel) == "function" then
+        local mouseoverGuid = UnitGUID("mouseover")
+        if isSecretValue(mouseoverGuid) then return end
+
+        local unit
+        if mouseoverGuid == guid then
+            unit = "mouseover"
+        else
+            local targetGuid = UnitGUID("target")
+            if isSecretValue(targetGuid) then return end
+            if targetGuid == guid then unit = "target" end
+        end
+
+        if unit then
+            local level = UnitLevel(unit)
+            if isSecretValue(level) then return end
+            if type(level) == "number" and level > 0 then
+                sourceLevel = level
+            end
+        end
     end
 
     local source = FDB.DB.sources[

@@ -260,7 +260,7 @@ test("herbalism identity, item aggregation, status/last and export", function()
     equal(f.PendingGathering, nil)
     equal(f:GetDatabaseStats().unresolvedLootWindows, 0)
     f:PrintStatus(); f:PrintLastObservation()
-    contains(table.concat(s.messages, "\n"), "geo-a-disenchant-correlation-6")
+    contains(table.concat(s.messages, "\n"), "geo-a-tooltip-taint-hotfix-1")
     contains(table.concat(s.messages, "\n"), "herbalism: 1")
     contains(table.concat(s.messages, "\n"), "last: herbalism gameobject 1618")
     contains(ForeverDB_Export, "B|gameobject|1618|0|herbalism|1")
@@ -695,7 +695,7 @@ test("status reports a distinguishable diagnostic build and debug state", functi
     local f, s = setup()
     f:PrintStatus()
     local output = table.concat(s.messages, "\n")
-    contains(output, "build: geo-a-disenchant-correlation-6 debug: on")
+    contains(output, "build: geo-a-tooltip-taint-hotfix-1 debug: on")
     contains(output, "schema: 11")
     contains(output, "0.7.3-alpha")
 end)
@@ -2188,6 +2188,209 @@ test("missing container API does not create a target", function()
     equal(f.PendingDisenchant, nil)
     equal(f:GetActiveDisenchant(), nil)
     equal(f:GetDatabaseStats().sourceCount, 0)
+end)
+
+local function protectedTooltipFixture(f, level)
+    local sourceLevel = tonumber(level) or 0
+    f.DB.sources[f:SourceKey("creature", 765432, sourceLevel)] = {
+        sourceType = "creature",
+        sourceId = 765432,
+        sourceLevel = sourceLevel,
+        buckets = {
+            mob = { observations = 1, items = {} },
+            skinning = { observations = 0, items = {} },
+        },
+    }
+    local tooltip = { lines = {} }
+    function tooltip:AddLine(line) self.lines[#self.lines + 1] = line end
+    function tooltip:AddDoubleLine(left, right)
+        self.lines[#self.lines + 1] = tostring(left) .. " | " .. tostring(right)
+    end
+    return tooltip
+end
+
+test("ParseSourceGuid still parses an ordinary creature GUID", function()
+    local f = setup()
+    issecretvalue = function() return false end
+    local kind, id = f:ParseSourceGuid("Creature-0-42-0-0-765432-0001")
+    equal(kind, "creature")
+    equal(id, 765432)
+end)
+
+test("ParseSourceGuid skips a secret GUID before strsplit", function()
+    local f = setup()
+    local secretGuid = "Creature-0-42-0-0-765432-0001"
+    issecretvalue = function(value) return rawequal(value, secretGuid) end
+    local rawStrsplit = strsplit
+    local splitCalls = 0
+    strsplit = function(separator, value)
+        splitCalls = splitCalls + 1
+        if issecretvalue(value) then error("secret GUID reached strsplit") end
+        return rawStrsplit(separator, value)
+    end
+    local kind, id = f:ParseSourceGuid(secretGuid)
+    equal(kind, nil)
+    equal(id, nil)
+    equal(splitCalls, 0)
+end)
+
+test("GetSourceNameFromGuid skips a secret GUID before API access", function()
+    local f = setup()
+    local secretGuid = "Creature-0-42-0-0-765432-0001"
+    issecretvalue = function(value) return value == secretGuid end
+    local nameCalls = 0
+    UnitNameFromGUID = function()
+        nameCalls = nameCalls + 1
+        return "Test Creature"
+    end
+    equal(f:GetSourceNameFromGuid(secretGuid), nil)
+    equal(nameCalls, 0)
+end)
+
+test("missing issecretvalue API preserves ordinary creature GUID parsing", function()
+    local f = setup()
+    issecretvalue = nil
+    local kind, id = f:ParseSourceGuid("Creature-0-42-0-0-765432-0001")
+    equal(kind, "creature")
+    equal(id, 765432)
+end)
+
+test("unit tooltip enriches normal accessible GUID and level data", function()
+    local f, s = setup()
+    issecretvalue = function() return false end
+    local tooltip = protectedTooltipFixture(f, 12)
+    s.tooltipCallbacks.unit(tooltip, {
+        guid = "Creature-0-42-0-0-765432-0001",
+        level = 12,
+    })
+    contains(table.concat(tooltip.lines, "\n"), "ForeverDB - local observations")
+    contains(table.concat(tooltip.lines, "\n"), "Loot - observed n=1")
+end)
+
+test("unit tooltip skips a secret GUID before parsing or tooltip mutation", function()
+    local f, s = setup()
+    local secretGuid = "Creature-0-42-0-0-765432-0001"
+    issecretvalue = function(value) return value == secretGuid end
+    local tooltip = protectedTooltipFixture(f, 12)
+    s.tooltipCallbacks.unit(tooltip, { guid = secretGuid, level = 12 })
+    equal(#tooltip.lines, 0)
+end)
+
+test("unit tooltip skips an inaccessible data table before reading fields", function()
+    local f, s = setup()
+    local protectedData = setmetatable({}, {
+        __index = function() error("read protected tooltip data") end,
+    })
+    issecretvalue = function(value) return rawequal(value, protectedData) end
+    local tooltip = protectedTooltipFixture(f, 12)
+    s.tooltipCallbacks.unit(tooltip, protectedData)
+    equal(#tooltip.lines, 0)
+end)
+
+test("unit tooltip skips secret level data", function()
+    local f, s = setup()
+    local secretLevel = setmetatable({}, {
+        __lt = function() error("compared secret level") end,
+    })
+    issecretvalue = function(value) return value == secretLevel end
+    local guid = "Creature-0-42-0-0-765432-0001"
+    local tooltip = protectedTooltipFixture(f, 12)
+    UnitGUID = function(unit) return unit == "mouseover" and guid or nil end
+    UnitLevel = function() return 12 end
+    s.tooltipCallbacks.unit(tooltip, { guid = guid, level = secretLevel })
+    equal(#tooltip.lines, 0)
+end)
+
+test("unit tooltip skips secret UnitGUID results before comparing them", function()
+    for _, secretUnit in ipairs({ "mouseover", "target" }) do
+        local f, s = setup()
+        local guid = "Creature-0-42-0-0-765432-0001"
+        local secretGuid = setmetatable({}, {
+            __eq = function() error("compared secret UnitGUID") end,
+        })
+        issecretvalue = function(value) return rawequal(value, secretGuid) end
+        local tooltip = protectedTooltipFixture(f, 0)
+        UnitGUID = function(unit)
+            if unit == secretUnit then return secretGuid end
+            if unit == "mouseover" then return "Creature-0-42-0-0-111111-0001" end
+        end
+        UnitLevel = function() return 12 end
+        s.tooltipCallbacks.unit(tooltip, { guid = guid })
+        equal(#tooltip.lines, 0)
+    end
+end)
+
+test("unit tooltip skips secret UnitLevel results before comparison", function()
+    local f, s = setup()
+    local guid = "Creature-0-42-0-0-765432-0001"
+    local secretLevel = setmetatable({}, {
+        __lt = function() error("compared secret UnitLevel") end,
+    })
+    issecretvalue = function(value) return value == secretLevel end
+    local tooltip = protectedTooltipFixture(f, 0)
+    UnitGUID = function(unit) return unit == "mouseover" and guid or nil end
+    UnitLevel = function() return secretLevel end
+    s.tooltipCallbacks.unit(tooltip, { guid = guid })
+    equal(#tooltip.lines, 0)
+end)
+
+test("item tooltip skips a secret player GUID before quest journal lookup", function()
+    local f, s = setup()
+    local secretGuid = setmetatable({}, {})
+    issecretvalue = function(value) return rawequal(value, secretGuid) end
+    UnitGUID = function(unit)
+        if unit == "player" then return secretGuid end
+    end
+    f.DB.questJournal = setmetatable({}, {
+        __index = function(_, key)
+            if rawequal(key, secretGuid) then
+                error("secret player GUID used as a table key")
+            end
+        end,
+    })
+    C_Item.GetItemNameByID = function(itemId)
+        return tonumber(itemId) == 6269 and "Test Disenchant Input" or nil
+    end
+    f.DB.sources["item:6269"] = {
+        sourceType = "item",
+        sourceId = 6269,
+        sourceLevel = 0,
+        name = "Item 6269",
+        buckets = {
+            disenchant = {
+                observations = 1,
+                items = {
+                    ["10940"] = {
+                        itemId = 10940,
+                        name = "Strange Dust",
+                        drops = 1,
+                        quantity = 1,
+                        questDrops = 1,
+                        questIds = { [90001] = true },
+                    },
+                },
+            },
+        },
+    }
+    f:InvalidateItemSourceIndex()
+    local tooltip = { lines = {} }
+    function tooltip:AddLine(line) self.lines[#self.lines + 1] = line end
+    function tooltip:AddDoubleLine(left, right)
+        self.lines[#self.lines + 1] = left .. " " .. right
+    end
+    s.tooltipCallbacks.item(tooltip, { id = 10940 })
+    contains(table.concat(tooltip.lines, "\n"), "Test Input [Disenchant]")
+end)
+
+test("missing issecretvalue API keeps ordinary tooltip enrichment functional", function()
+    local f, s = setup()
+    issecretvalue = nil
+    local tooltip = protectedTooltipFixture(f, 12)
+    s.tooltipCallbacks.unit(tooltip, {
+        guid = "Creature-0-42-0-0-765432-0001",
+        level = 12,
+    })
+    contains(table.concat(tooltip.lines, "\n"), "ForeverDB - local observations")
 end)
 
 consolePrint(passed .. " simulated checks passed; live WoW E2E remains PENDING")
