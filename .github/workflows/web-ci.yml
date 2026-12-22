@@ -223,8 +223,7 @@ jobs:
         run: npm audit --omit=dev --audit-level=high
       # The FULL audit still runs and every moderate-or-higher advisory still fails, except an advisory covered by an exact, in-force,
       # owner-approved exception (.github/audit-exceptions.json; docs/web/dependency-audit-exceptions.md). The gate parses the structured
-      # JSON, fails closed on a malformed report, an expired/obsolete/non-matching exception, and from 2026-12-16 00:00 UTC for the
-      # current one. `|| true` only keeps npm's own non-zero exit (it exits 1 whenever it finds anything) from skipping the gate: the
+      # JSON, fails closed on a malformed report and any expired/obsolete/non-matching exception. `|| true` only keeps npm's own non-zero exit (it exits 1 whenever it finds anything) from skipping the gate: the
       # gate's exit code is the step result. The production audit above is unchanged and independent.
       - name: Full dependency audit incl. devDependencies (moderate and above fail; owner-approved time-limited exceptions only)
         if: ${{ !cancelled() }}
