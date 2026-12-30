@@ -67,10 +67,13 @@ describe("shipped exception record", () => {
     expect([...e.directRoots].sort()).toEqual(Object.entries(FULL.vulnerabilities).filter(([, v]) => (v as Any).isDirect).map(([k]) => k).sort());
   });
   it("the ONLY dependency override is the scoped minimatch pin for @typescript-eslint/typescript-estree, and it resolves to the patched line", () => {
-    expect(PKG.overrides).toEqual({ "@typescript-eslint/typescript-estree": { minimatch: "^11.0.4" } });
+    expect(PKG.overrides).toEqual({ "@typescript-eslint/typescript-estree": { minimatch: "^11.0.25" } });
     const lock = json(join(process.cwd(), "package-lock.json"));
     const nested = lock.packages["node_modules/@typescript-eslint/typescript-estree/node_modules/minimatch"];
-    expect(nested.version).toMatch(/^11\.(0\.[4-9]|0\.\d{2,}|[1-9])/); // >= 11.0.4 (fix is >= 11.0.1)
+    // GHSA-p9q2-3w37-w9wr affects >= 11.0.0 < 11.0.25.
+    expect(nested.version).toMatch(/^11\.\d+\.\d+$/);
+    const [, minor, patch] = nested.version.split(".").map(Number);
+    expect(minor > 0 || patch >= 25).toBe(true);
     // Every other copy stays on its owner's declared line (3.1.x for the ESLint plugins); a GLOBAL override would have changed these.
     expect(lock.packages["node_modules/minimatch"].version).toMatch(/^3\.1\./);
     const copies = Object.keys(lock.packages).filter((k) => k.endsWith("/node_modules/minimatch") || k === "node_modules/minimatch");
