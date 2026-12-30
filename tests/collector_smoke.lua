@@ -260,7 +260,7 @@ test("herbalism identity, item aggregation, status/last and export", function()
     equal(f.PendingGathering, nil)
     equal(f:GetDatabaseStats().unresolvedLootWindows, 0)
     f:PrintStatus(); f:PrintLastObservation()
-    contains(table.concat(s.messages, "\n"), "geo-a-tooltip-taint-hotfix-1")
+    contains(table.concat(s.messages, "\n"), "geo-a-tooltip-taint-hotfix-2")
     contains(table.concat(s.messages, "\n"), "herbalism: 1")
     contains(table.concat(s.messages, "\n"), "last: herbalism gameobject 1618")
     contains(ForeverDB_Export, "B|gameobject|1618|0|herbalism|1")
@@ -695,7 +695,7 @@ test("status reports a distinguishable diagnostic build and debug state", functi
     local f, s = setup()
     f:PrintStatus()
     local output = table.concat(s.messages, "\n")
-    contains(output, "build: geo-a-tooltip-taint-hotfix-1 debug: on")
+    contains(output, "build: geo-a-tooltip-taint-hotfix-2 debug: on")
     contains(output, "schema: 11")
     contains(output, "0.7.3-alpha")
 end)
@@ -2245,6 +2245,84 @@ test("GetSourceNameFromGuid skips a secret GUID before API access", function()
     end
     equal(f:GetSourceNameFromGuid(secretGuid), nil)
     equal(nameCalls, 0)
+end)
+
+test("loot capture skips a secret target GUID before source-name matching", function()
+    local f, s = setup()
+    local sourceGuid = "Creature-0-42-0-0-765432-0001"
+    local secretTargetGuid = setmetatable({}, {
+        __eq = function() error("compared secret target GUID") end,
+    })
+    local checkedSecret = false
+    issecretvalue = function(value)
+        if rawequal(value, secretTargetGuid) then
+            checkedSecret = true
+            return true
+        end
+        return false
+    end
+    s.guid = sourceGuid
+    s.slots = { { id = 700, qty = 1 } }
+    UnitGUID = function(unit)
+        if unit == "target" then return secretTargetGuid end
+        return nil
+    end
+    UnitName = function() error("secret target must not be used for name lookup") end
+
+    f:CaptureLootWindow()
+
+    assert(checkedSecret, "target GUID should be classified before matching")
+    equal(f.DB.sources["creature:765432:0"].buckets.mob.observations, 1)
+end)
+
+test("loot capture skips a secret UnitLevel after safe target GUID match", function()
+    local f, s = setup()
+    local sourceGuid = "Creature-0-42-0-0-765432-0001"
+    local secretLevel = setmetatable({}, {
+        __lt = function() error("compared secret target level") end,
+    })
+    local checkedSecret = false
+    issecretvalue = function(value)
+        if rawequal(value, secretLevel) then
+            checkedSecret = true
+            return true
+        end
+        return false
+    end
+    s.guid = sourceGuid
+    s.slots = { { id = 700, qty = 1 } }
+    UnitGUID = function(unit)
+        if unit == "target" then return sourceGuid end
+        return nil
+    end
+    UnitLevel = function() return secretLevel end
+
+    f:CaptureLootWindow()
+
+    assert(checkedSecret, "target level should be classified before comparison")
+    equal(f.DB.sources["creature:765432:0"].buckets.mob.observations, 1)
+end)
+
+test("gathering SENT ignores secret spell-name arguments before matching", function()
+    local f, s = setup()
+    local secretName = setmetatable({}, {
+        __eq = function() error("compared secret spell argument") end,
+    })
+    local checkedSecret = false
+    issecretvalue = function(value)
+        if rawequal(value, secretName) then
+            checkedSecret = true
+            return true
+        end
+        return false
+    end
+    C_Spell.GetSpellName = function() return secretName end
+
+    s:event("UNIT_SPELLCAST_SENT", "player", "Cast-secret", secretName)
+
+    assert(checkedSecret, "spell event value should be classified before matching")
+    equal(f.PendingGathering, nil)
+    equal(f.DB.snapshotRevision, 1)
 end)
 
 test("missing issecretvalue API preserves ordinary creature GUID parsing", function()

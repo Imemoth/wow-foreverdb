@@ -343,13 +343,31 @@ local function resolveSourceName(guid, sourceType)
     local name = FDB:GetSourceNameFromGuid(guid)
     if name and name ~= "" then return name end
 
+    local function unitGuidMatches(unit)
+        if type(UnitGUID) ~= "function" then return false end
+        local unitGuid = UnitGUID(unit)
+        if FDB:IsSecretValue(unitGuid) or type(unitGuid) ~= "string" then
+            return false
+        end
+        return unitGuid == guid
+    end
+
+    local function safeUnitName(unit)
+        if type(UnitName) ~= "function" then return nil end
+        local unitName = UnitName(unit)
+        if FDB:IsSecretValue(unitName) or type(unitName) ~= "string" then
+            return nil
+        end
+        return unitName
+    end
+
     if sourceType == "creature" then
-        if UnitGUID("target") == guid then
-            return UnitName("target")
+        if unitGuidMatches("target") then
+            return safeUnitName("target")
         end
     elseif sourceType == "gameobject" then
-        if UnitGUID("npc") == guid then
-            return UnitName("npc")
+        if unitGuidMatches("npc") then
+            return safeUnitName("npc")
         end
     end
 
@@ -607,10 +625,16 @@ function FDB:CaptureLootWindow(readyAt, openedAt)
         end
 
         if sourceType == "creature" then
-            if UnitGUID("target") == sourceGuid
-                and UnitLevel then
+            local targetGuid = type(UnitGUID) == "function"
+                and UnitGUID("target")
+            if not self:IsSecretValue(targetGuid)
+                and type(targetGuid) == "string"
+                and targetGuid == sourceGuid
+                and type(UnitLevel) == "function" then
                 local level = UnitLevel("target")
-                if level and level > 0 then
+                if not self:IsSecretValue(level)
+                    and type(level) == "number"
+                    and level > 0 then
                     observedLevel = level
                 end
             end

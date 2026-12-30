@@ -27,6 +27,11 @@ local function pack(...)
     return { n = select("#", ...), ... }
 end
 
+local function isSecretValue(value)
+    return type(FDB.IsSecretValue) == "function"
+        and FDB:IsSecretValue(value)
+end
+
 local function sourceGuid()
     local guid = UnitGUID and UnitGUID("npc")
     local sourceType = FDB:ParseSourceGuid(guid)
@@ -35,18 +40,26 @@ end
 
 local function readSpell(args)
     for index = 2, args.n or #args do
-        local spellId = tonumber(args[index])
-        local kind = spellId and GATHERING_SPELLS[spellId]
-        if kind then return kind, spellId, index end
+        local value = args[index]
+        if not isSecretValue(value) then
+            local spellId = tonumber(value)
+            local kind = spellId and GATHERING_SPELLS[spellId]
+            if kind then return kind, spellId, index end
+        end
     end
 
     -- Some older clients expose the localized spell name and rank rather than
     -- the numeric ID. Support only exact API spell-name matches.
     for _, spellId in ipairs({ 2575, 2366 }) do
         local name = getSpellName(spellId)
-        for index = 2, args.n or #args do
-            if type(args[index]) == "string" and args[index] == name then
-                return GATHERING_SPELLS[spellId], spellId, nil
+        if not isSecretValue(name) and type(name) == "string" then
+            for index = 2, args.n or #args do
+                local value = args[index]
+                if not isSecretValue(value)
+                    and type(value) == "string"
+                    and value == name then
+                    return GATHERING_SPELLS[spellId], spellId, nil
+                end
             end
         end
     end
@@ -58,7 +71,9 @@ local function castGuidFrom(args, spellIndex)
     local candidate = args[spellIndex - 1]
     -- WoW cast GUIDs use the Cast- prefix. A target name or spell name is not
     -- a cast identity and must never be promoted into one.
-    if type(candidate) == "string" and candidate:match("^Cast%-") then
+    if not isSecretValue(candidate)
+        and type(candidate) == "string"
+        and candidate:match("^Cast%-") then
         return candidate
     end
     return nil
@@ -85,7 +100,7 @@ local function setPending(kind, guid, metadata)
 end
 
 local function onSent(unit, ...)
-    if unit ~= "player" then return end
+    if isSecretValue(unit) or unit ~= "player" then return end
     local overlap = activeCast ~= nil or FDB.PendingGathering ~= nil
     -- Any new player cast invalidates the earlier correlation window. If the
     -- new cast is itself gathering, keep only a blocked marker so its success
@@ -108,7 +123,7 @@ local function onSent(unit, ...)
 end
 
 local function onSucceeded(unit, ...)
-    if unit ~= "player" then return end
+    if isSecretValue(unit) or unit ~= "player" then return end
 
     local args = pack(unit, ...)
     local kind, spellId, spellIndex = readSpell(args)
@@ -178,11 +193,11 @@ local function onSucceeded(unit, ...)
 end
 
 local function onFailed(unit, ...)
-    if unit ~= "player" then return end
+    if isSecretValue(unit) or unit ~= "player" then return end
     local args = pack(unit, ...)
     local failedCastGuid
     for index = 2, args.n or #args do
-        if type(args[index]) == "string" then
+        if not isSecretValue(args[index]) and type(args[index]) == "string" then
             failedCastGuid = args[index]
         end
     end
