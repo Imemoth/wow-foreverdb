@@ -12,6 +12,11 @@ local GATHERING_INSTANCE_DEDUP_SECONDS = 600
 local CORRELATED_GATHERING_LOOT_WINDOW_SECONDS = 4
 local CORRELATED_FISHING_LOOT_WINDOW_SECONDS = 5
 
+local function isSecretValue(value)
+    return type(FDB.IsSecretValue) == "function"
+        and FDB:IsSecretValue(value)
+end
+
 local CHEST_WORDS = {
     "chest",
     "coffer",
@@ -346,7 +351,7 @@ local function resolveSourceName(guid, sourceType)
     local function unitGuidMatches(unit)
         if type(UnitGUID) ~= "function" then return false end
         local unitGuid = UnitGUID(unit)
-        if FDB:IsSecretValue(unitGuid) or type(unitGuid) ~= "string" then
+        if isSecretValue(unitGuid) or type(unitGuid) ~= "string" then
             return false
         end
         return unitGuid == guid
@@ -355,7 +360,7 @@ local function resolveSourceName(guid, sourceType)
     local function safeUnitName(unit)
         if type(UnitName) ~= "function" then return nil end
         local unitName = UnitName(unit)
-        if FDB:IsSecretValue(unitName) or type(unitName) ~= "string" then
+        if isSecretValue(unitName) or type(unitName) ~= "string" then
             return nil
         end
         return unitName
@@ -627,12 +632,12 @@ function FDB:CaptureLootWindow(readyAt, openedAt)
         if sourceType == "creature" then
             local targetGuid = type(UnitGUID) == "function"
                 and UnitGUID("target")
-            if not self:IsSecretValue(targetGuid)
+            if not isSecretValue(targetGuid)
                 and type(targetGuid) == "string"
                 and targetGuid == sourceGuid
                 and type(UnitLevel) == "function" then
                 local level = UnitLevel("target")
-                if not self:IsSecretValue(level)
+                if not isSecretValue(level)
                     and type(level) == "number"
                     and level > 0 then
                     observedLevel = level
