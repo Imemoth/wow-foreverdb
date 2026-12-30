@@ -12,6 +12,11 @@ local GATHERING_INSTANCE_DEDUP_SECONDS = 600
 local CORRELATED_GATHERING_LOOT_WINDOW_SECONDS = 4
 local CORRELATED_FISHING_LOOT_WINDOW_SECONDS = 5
 
+local function isSecretValue(value)
+    return type(FDB.IsSecretValue) == "function"
+        and FDB:IsSecretValue(value)
+end
+
 local CHEST_WORDS = {
     "chest",
     "coffer",
@@ -343,13 +348,31 @@ local function resolveSourceName(guid, sourceType)
     local name = FDB:GetSourceNameFromGuid(guid)
     if name and name ~= "" then return name end
 
+    local function unitGuidMatches(unit)
+        if type(UnitGUID) ~= "function" then return false end
+        local unitGuid = UnitGUID(unit)
+        if isSecretValue(unitGuid) or type(unitGuid) ~= "string" then
+            return false
+        end
+        return unitGuid == guid
+    end
+
+    local function safeUnitName(unit)
+        if type(UnitName) ~= "function" then return nil end
+        local unitName = UnitName(unit)
+        if isSecretValue(unitName) or type(unitName) ~= "string" then
+            return nil
+        end
+        return unitName
+    end
+
     if sourceType == "creature" then
-        if UnitGUID("target") == guid then
-            return UnitName("target")
+        if unitGuidMatches("target") then
+            return safeUnitName("target")
         end
     elseif sourceType == "gameobject" then
-        if UnitGUID("npc") == guid then
-            return UnitName("npc")
+        if unitGuidMatches("npc") then
+            return safeUnitName("npc")
         end
     end
 
@@ -607,10 +630,16 @@ function FDB:CaptureLootWindow(readyAt, openedAt)
         end
 
         if sourceType == "creature" then
-            if UnitGUID("target") == sourceGuid
-                and UnitLevel then
+            local targetGuid = type(UnitGUID) == "function"
+                and UnitGUID("target")
+            if not isSecretValue(targetGuid)
+                and type(targetGuid) == "string"
+                and targetGuid == sourceGuid
+                and type(UnitLevel) == "function" then
                 local level = UnitLevel("target")
-                if level and level > 0 then
+                if not isSecretValue(level)
+                    and type(level) == "number"
+                    and level > 0 then
                     observedLevel = level
                 end
             end
